@@ -1,0 +1,290 @@
+"""PNG2SVG 向量化 v2：位图 -> 合法 SVG（line/path/circle/text）。
+
+v2 相对 v1 的三个修正（依据 sample 参考件实测统计）：
+  1. 线检测直接在二值墨迹上跑 HoughLinesP（不跑 Canny，避免笔画双线边），
+     minLineLength 降到 12（参考线中位长仅 ~31px，40 会漏掉一半几何）。
+  2. 圆只保留"同半径成簇"的（>=4 个且半径 std<1.5）：001 的 31 个轴号气泡
+     半径全部 =17.8；Hough 的其余圆全是噪声，直接丢弃。
+  3. 共线合并改为桶内合并（角度 1.5° x 偏移 2px 分桶），O(n log n)，
+     并做包含去重（重合线只画一次）。
+
+用法：
+  .venv\\Scripts\\python tools\\png2svg\\extract.py <drawing.png> <out.svg>
+  .venv\\Scripts\\python tools\\png2svg\\extract.py --all data/sample_png2svg artifacts/cand
+"""
+
+import argparse
+import math
+import os
+import re
+import sys
+
+import cv2
+import numpy as np
+
+W_LINE = 1.5
+
+
+def load_ink(path, thresh=160):
+    img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise SystemExit("无法读取图像: %s" % path)
+    ink = (img < thresh).astype(np.uint8) * 255
+    return img, ink
+
+
+def split_components(ink):
+    """连通域分析：返回 (去字形后的线图像, 实心方块列表, 字形数)。
+
+    字形判据：小（<=30px）、面积适中、非实心方块 —— 从线检测输入里抹掉，
+    避免文字笔画被 Hough 当短线（v2 的 annotation 误报主因）。
+    实心方块判据：8~40px、长宽比 0.7~1.4、填充率 >=0.75 —— 结构图柱/基础。
+    """
+    m = (ink > 0).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    glyph = np.zeros_like(m)
+    cols = []
+    nglyph = 0
+    for i in range(1, n):
+        x, y, w, h, a = stats[i]
+        fill = a / max(1, w * h)
+        if 8 <= w <= 40 and 8 <= h <= 40 and 0.7 <= w / max(1, h) <= 1.4 and fill >= 0.75:
+            cols.append((float(x), float(y), float(w), float(h)))
+            continue
+        if w <= 30 and h <= 30 and 4 <= a <= 350:
+            glyph[lab == i] = 1
+            nglyph += 1
+    line_img = np.where(glyph > 0, 0, ink)
+    return line_img, cols, nglyph
+
+
+def detect_lines(ink, min_len=12, max_gap=3, thresh=28):
+    lines = cv2.HoughLinesP(ink, 1, math.pi / 360, threshold=thresh,
+                            minLineLength=min_len, maxLineGap=max_gap)
+    out = []
+    if lines is None:
+        return out
+    for l in np.asarray(lines).reshape(-1, 4):
+        x1, y1, x2, y2 = (int(v) for v in l)
+        if x1 == x2 and y1 == y2:
+            continue
+        out.append((float(x1), float(y1), float(x2), float(y2)))
+    return out
+
+
+def detect_circles(ink):
+    """只保留同半径成簇的圆（轴号气泡/钢筋点），其余视为噪声。"""
+    blur = cv2.GaussianBlur(ink, (3, 3), 0)
+    raw = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, dp=1, minDist=25,
+                           param1=100, param2=50, minRadius=3, maxRadius=30)
+    if raw is None:
+        return []
+    cs = np.round(np.asarray(raw)[0]).astype(int)
+    radii = cs[:, 2]
+    order = np.argsort(radii)
+    groups, cur = [], [order[0]]
+    for k in order[1:]:
+        if radii[k] - radii[cur[-1]] <= 1:
+            cur.append(k)
+        else:
+            groups.append(cur)
+            cur = [k]
+    groups.append(cur)
+    out = []
+    for g in groups:
+        if len(g) < 4:
+            continue
+        rr = radii[g]
+        if float(np.std(rr)) > 1.5:
+            continue
+        r_med = float(np.median(rr))
+        seen = set()
+        for i in g:
+            x, y = int(cs[i][0]), int(cs[i][1])
+            key = (x // 6, y // 6)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((float(x), float(y), r_med))
+    return out
+
+
+def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0):
+    """按 (角度桶, 偏移桶) 分组，组内沿方向排序合并重叠/近接段。"""
+    buckets = {}
+    for s in segs:
+        x1, y1, x2, y2 = s
+        a = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180.0
+        # 归一到 [0,180)，方向向量
+        rad = math.radians(a)
+        ux, uy = math.cos(rad), math.sin(rad)
+        mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+        rho = mx * (-uy) + my * ux  # 中点到原点的有符号垂直距
+        key = (int(round(a / ang_bin)), int(round(rho / off_bin)))
+        buckets.setdefault(key, []).append((s, rho))
+    out = []
+    for key, entries in buckets.items():
+        ss = [e[0] for e in entries]
+        a = key[0] * ang_bin
+        rad = math.radians(a)
+        ux, uy = math.cos(rad), math.sin(rad)
+        # 用组内长度加权平均 rho，减少量化误差
+        wsum = sum(math.hypot(s[2] - s[0], s[3] - s[1]) for s in ss) or 1.0
+        rho = sum(r * math.hypot(s[2] - s[0], s[3] - s[1]) for s, r in entries) / wsum
+        # 投影到方向轴
+        items = []
+        for x1, y1, x2, y2 in ss:
+            p1 = x1 * ux + y1 * uy
+            p2 = x2 * ux + y2 * uy
+            lo, hi = min(p1, p2), max(p1, p2)
+            items.append([lo, hi])
+        items.sort()
+        merged = [items[0]]
+        for lo, hi in items[1:]:
+            if lo <= merged[-1][1] + gap_tol:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        ox, oy = -uy * rho, ux * rho  # 桶中心线基点
+        for lo, hi in merged:
+            out.append((ox + lo * ux, oy + lo * uy, ox + hi * ux, oy + hi * uy))
+    # 包含去重（跨桶也可能重合）：按长度降序，丢弃被更长段覆盖 >=95% 的
+    def ln(s):
+        return math.hypot(s[2] - s[0], s[3] - s[1])
+    out.sort(key=ln, reverse=True)
+    kept = []
+    for s in out:
+        if ln(s) < 6:
+            continue
+        drop = False
+        x1, y1, x2, y2 = s
+        for k in kept[:400]:  # 只和较长的前 400 比，控成本
+            kx1, ky1, kx2, ky2 = k
+            dx, dy = kx2 - kx1, ky2 - ky1
+            L2 = dx * dx + dy * dy or 1.0
+            t1 = ((x1 - kx1) * dx + (y1 - ky1) * dy) / L2
+            t2 = ((x2 - kx1) * dx + (y2 - ky1) * dy) / L2
+            lo, hi = min(t1, t2), max(t1, t2)
+            lo, hi = max(lo, 0.0), min(hi, 1.0)
+            if hi <= lo:
+                continue
+            # 垂直距离
+            d = abs(dy * (x1 - kx1) - dx * (y1 - ky1)) / math.sqrt(L2)
+            if d <= 3.0 and (hi - lo) * math.sqrt(L2) >= 0.95 * ln(s):
+                drop = True
+                break
+        if not drop:
+            kept.append(s)
+    return kept
+
+
+def classify(segs, circles, W, H):
+    """v2 保守三分类：grid / annotation / wall。宁缺勿滥。"""
+    diag = math.hypot(W, H)
+    long_th = diag * 0.30
+
+    def is_h(s):
+        return abs(s[3] - s[1]) < 3 and math.hypot(s[2] - s[0], s[3] - s[1]) > long_th
+
+    def is_v(s):
+        return abs(s[2] - s[0]) < 3 and math.hypot(s[2] - s[0], s[3] - s[1]) > long_th
+
+    def periodic(vals, min_n=6):
+        vals = sorted(set(vals))
+        if len(vals) < min_n:
+            return set()
+        gaps = np.diff(vals)
+        gaps = gaps[gaps > 8]
+        if len(gaps) < 4:
+            return set()
+        cv = float(np.std(gaps) / max(1e-9, np.mean(gaps)))
+        if cv > 0.35:
+            return set()
+        # 只把参与等间距序列的线算 grid：这里简化为全部该方向长线
+        return set(vals)
+
+    hs = periodic([round((s[1] + s[3]) / 2) for s in segs if is_h(s)])
+    vs = periodic([round((s[0] + s[2]) / 2) for s in segs if is_v(s)])
+
+    out = []
+    for s in segs:
+        L = math.hypot(s[2] - s[0], s[3] - s[1])
+        if is_h(s) and round((s[1] + s[3]) / 2) in hs:
+            out.append("grid")
+        elif is_v(s) and round((s[0] + s[2]) / 2) in vs:
+            out.append("grid")
+        elif L < 60:
+            out.append("annotation")
+        else:
+            out.append("wall")
+    # 圆：等半径成簇 = 轴号气泡 = grid
+    cls_c = ["grid"] * len(circles)
+    return out, cls_c
+
+
+def to_svg(W, H, lines, line_cls, circles, circle_cls):
+    parts = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (W, H, W, H),
+    ]
+    for (x1, y1, x2, y2), c in zip(lines, line_cls):
+        parts.append('<line stroke="black" stroke-width="%g" fill="none" data-semantic-name="%s" '
+                     'x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" />' % (W_LINE, c, x1, y1, x2, y2))
+    for (cx, cy, r), c in zip(circles, circle_cls):
+        parts.append('<circle stroke="black" stroke-width="%g" fill="none" data-semantic-name="%s" '
+                     'cx="%.2f" cy="%.2f" r="%.2f" />' % (W_LINE, c, cx, cy, r))
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def run_one(png, out, thresh=160):
+    img, ink = load_ink(png, thresh)
+    H, W = ink.shape
+    line_img, cols, nglyph = split_components(ink)
+    segs = detect_lines(line_img)
+    segs = merge_segments(segs)
+    circles = detect_circles(line_img)
+    line_cls, circle_cls = classify(segs, circles, W, H)
+    # 实心方块 -> 柱（拆成 4 条 line，几何禁用矩形元素）
+    col_segs, col_cls = [], []
+    for (x, y, w, h) in cols:
+        col_segs += [(x, y, x + w, y), (x + w, y, x + w, y + h),
+                     (x + w, y + h, x, y + h), (x, y + h, x, y)]
+        col_cls += ["concrete_column"] * 4
+    segs = list(segs) + col_segs
+    line_cls = list(line_cls) + col_cls
+    os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(to_svg(W, H, segs, line_cls, circles, circle_cls))
+    return W, H, len(segs), len(circles), len(cols), nglyph
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("png", nargs="?")
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--all", help="题目根目录（含 001/input/drawing.png）")
+    ap.add_argument("--cand", help="--all 的输出目录（写 <题号>.svg）")
+    ap.add_argument("--thresh", type=int, default=160)
+    args = ap.parse_args()
+
+    if args.all:
+        for q in sorted(os.listdir(args.all)):
+            png = os.path.join(args.all, q, "input", "drawing.png")
+            if not (os.path.isdir(os.path.join(args.all, q)) and os.path.isfile(png)):
+                continue
+            out = os.path.join(args.cand or "artifacts/cand", q + ".svg")
+            W, H, nl, nc, ncol, nglyph = run_one(png, out, args.thresh)
+            print("%s %dx%d lines=%d circles=%d cols=%d glyphs=%d -> %s"
+                  % (q, W, H, nl, nc, ncol, nglyph, out))
+        return
+    if not args.png or not args.out:
+        ap.print_help()
+        sys.exit(2)
+    W, H, nl, nc, ncol, nglyph = run_one(args.png, args.out, args.thresh)
+    print("png %dx%d lines=%d circles=%d cols=%d glyphs=%d -> %s"
+          % (W, H, nl, nc, ncol, nglyph, args.out))
+
+
+if __name__ == "__main__":
+    main()
