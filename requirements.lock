@@ -17,3 +17,8 @@ trimesh==5.2.5
 numpy==2.5.5
 scipy==1.18.1
 networkx==3.7
+
+# PNG2SVG 工具链（2026-12-24 实装版本）
+opencv-python-headless==5.1.0.95
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.32.0

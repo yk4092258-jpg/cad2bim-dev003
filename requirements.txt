@@ -12,3 +12,8 @@ pytest
 # 后续阶段核心依赖（阶段四 IFC 引擎与阶段八网格评测）
 ifcopenshell
 trimesh
+
+# PNG2SVG 工具链（tools/png2svg/，2026-12-24 加入）
+opencv-python-headless>=4.10
+# 可选：文字层 OCR（缺装时 extract.py 自动跳过文字，不报错）
+rapidocr-onnxruntime>=1.4
