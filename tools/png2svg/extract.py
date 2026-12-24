@@ -833,31 +833,27 @@ def trim_grid_to_core(segs, cls):
     if not wp:
         return segs
     wt = cKDTree(np.vstack(wp))
+    # 主体范围 = wall 线中心的 10~90 百分位（外围尺寸线在边缘，被分位数自然排除）
+    wy = np.array([(s[1] + s[3]) / 2 for s, c in zip(segs, cls) if c == "wall"])
+    wx = np.array([(s[0] + s[2]) / 2 for s, c in zip(segs, cls) if c == "wall"])
+    if len(wy) < 20:
+        return segs
+    ylo, yhi = np.percentile(wy, [10, 90])
+    xlo, xhi = np.percentile(wx, [10, 90])
     out = []
     for s, c in zip(segs, cls):
         if c != "grid":
             out.append(s)
             continue
         x1, y1, x2, y2 = s
-        L = math.hypot(x2 - x1, y2 - y1)
-        if L < 40:
+        if abs(x1 - x2) < 3:  # 竖线：裁 y 到主体范围
+            a, b = max(min(y1, y2), ylo), min(max(y1, y2), yhi)
+            out.append((x1, a, x2, b) if b - a >= 100 else s)
+        elif abs(y1 - y2) < 3:  # 横线：裁 x
+            a, b = max(min(x1, x2), xlo), min(max(x1, x2), xhi)
+            out.append((a, y1, b, y2) if b - a >= 100 else s)
+        else:
             out.append(s)
-            continue
-        n = max(2, int(L / 5))
-        ts = np.linspace(0, 1, n)
-        px = x1 + (x2 - x1) * ts
-        py = y1 + (y2 - y1) * ts
-        d, _ = wt.query(np.stack([px, py], axis=1), k=1)
-        hit = np.where(d <= 40.0)[0]
-        if len(hit) < 2:
-            out.append(s)
-            continue
-        lo, hi = hit[0] / (n - 1), hit[-1] / (n - 1)
-        # 两端各留 15px 余量（参考件轴线略伸出首末墙）
-        m = 15.0 / L
-        lo, hi = max(0.0, lo - m), min(1.0, hi + m)
-        out.append((x1 + (x2 - x1) * lo, y1 + (y2 - y1) * lo,
-                    x1 + (x2 - x1) * hi, y1 + (y2 - y1) * hi))
     return out
 
 
@@ -920,6 +916,7 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
     segs = trim_grid_to_orthogonal(
         segs, line_cls, getattr(classify, "h_levels", set()), getattr(classify, "v_levels", set())
     )
+    # segs = trim_grid_to_core(segs, line_cls)  # R16 A/B: 001 grid 仍 0 且 tot 0.430->0.413（气泡区引线墨迹被裁掉），停用
     # 点划线直扫（R&D 留档，实测停用）：grid 略起（010 0.28）但整行噪声把 IoU
     # 0.695->0.52、mean 0.412->0.341 —— 密集家具/文字行也会命中"多段短run"图案。
     # dash = detect_dash_lines(ink)
