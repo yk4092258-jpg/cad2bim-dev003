@@ -118,7 +118,7 @@ def detect_lines(ink, min_len=12, max_gap=25, thresh=28):
     return out
 
 
-def detect_morph_lines(ink, min_len=10):
+def detect_morph_lines(ink, min_len=10):  # 6 实测降分(IoU 0.695->0.647)：文字碎笔被当短线
     """形态学提取水平/垂直笔画 —— 对 CAD 栅格图远比 Hough 稳（参考件 83~86% 轴对齐）。
 
     水平：1×min_len 结构元腐蚀 → 得水平线掩膜 → 连通域端点；垂直同理。
