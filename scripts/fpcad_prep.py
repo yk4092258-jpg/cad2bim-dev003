@@ -35,6 +35,17 @@ FILES = {
 }
 
 
+def _fix_upstream_import():
+    """上游 bug：preprocess 脚本 import _utils_dataset，仓库文件名却是 utils_dataset.py。
+    自动补一份别名文件（不覆盖已有），否则 preprocess_svg/svg2png 必 ImportError。"""
+    src = os.path.join(CT_DIR, "preprocess", "utils_dataset.py")
+    dst = os.path.join(CT_DIR, "preprocess", "_utils_dataset.py")
+    if os.path.isfile(src) and not os.path.isfile(dst):
+        import shutil
+        shutil.copyfile(src, dst)
+        print("已补 preprocess/_utils_dataset.py（上游 import 名不匹配 bug 的别名补丁）")
+
+
 def run(cmd):
     print("+", " ".join(cmd), flush=True)
     return subprocess.call(cmd) == 0
@@ -81,6 +92,7 @@ def do_extract():
 
 
 def do_rasterize():
+    _fix_upstream_import()
     # 核对记录（2026-12-24）：仓库 README 示例写 --train_00/--svg_dir 等，但仓库内
     # preprocess/svg2png.py 实际参数是 --data_save_dir（脚本以代码为准，README 过时）。
     # 输出直接落在 data_save_dir 下的 svg/{train,val,test} 与 png/{...}。
@@ -91,6 +103,7 @@ def do_rasterize():
 
 
 def do_npy():
+    _fix_upstream_import()
     for split in ("train", "test", "val"):
         src = os.path.join(SVG_RAW, "svg", split)
         out = os.path.join(SVG_RAW, "npy", split)
