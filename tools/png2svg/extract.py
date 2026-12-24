@@ -361,13 +361,13 @@ def classify(segs, circles, W, H):
     def is_v(s):
         return abs(s[2] - s[0]) < 3 and math.hypot(s[2] - s[0], s[3] - s[1]) > long_th
 
-    def periodic(vals, min_n=6):
+    def periodic(vals, min_n=4):
         vals = sorted(set(vals))
         if len(vals) < min_n:
             return set()
         gaps = np.diff(vals)
         gaps = gaps[gaps > 8]
-        if len(gaps) < 4:
+        if len(gaps) < 3:
             return set()
         cv = float(np.std(gaps) / max(1e-9, np.mean(gaps)))
         if cv > 0.35:
@@ -376,6 +376,9 @@ def classify(segs, circles, W, H):
 
     hs = periodic([round((s[1] + s[3]) / 2) for s in segs if is_h(s)])
     vs = periodic([round((s[0] + s[2]) / 2) for s in segs if is_v(s)])
+    # 存下来供 grid 裁剪用（正交方向的等间距轴集合）
+    classify.h_levels = hs
+    classify.v_levels = vs
 
     out = []
     for s in segs:
@@ -441,6 +444,121 @@ def classify(segs, circles, W, H):
     # 圆：等半径成簇 = 轴号气泡 = grid
     cls_c = ["grid"] * len(circles)
     return out, cls_c
+
+
+def detect_dash_lines(ink, min_span=0.45, min_runs=6, max_run=60):
+    """直扫点划线轴：某行/列的墨迹呈"多段短 run + 均匀小间隙"且总跨度大 → 一条 grid 轴。
+
+    背景：横/竖 grid 是 dash-dot 线，形态学按 min_len 提出来的是碎 dash，
+    合并 gap 调大又会把共线墙段误并（v8 实测降分）。此检测器**只在 dash 图案上**
+    成线，天然区分实线墙。返回 [(x1,y1,x2,y2), ...] 已按首末 run 截断。
+    """
+    m = ink > 0
+    H, W = m.shape
+    out = []
+    # 水平
+    rowsum = m.sum(axis=1)
+    for y in range(1, H - 1):
+        if rowsum[y] < W * min_span * 0.3:
+            continue
+        band = m[y - 1] | m[y] | m[y + 1]
+        d = np.diff(band.astype(np.int8))
+        starts = np.where(d == 1)[0] + 1
+        ends = np.where(d == -1)[0] + 1
+        if band[0]:
+            starts = np.r_[0, starts]
+        if band[-1]:
+            ends = np.r_[ends, W - 1]
+        if len(starts) < min_runs:
+            continue
+        runs = ends - starts
+        if float(np.median(runs)) > max_run:
+            continue
+        span = ends[-1] - starts[0]
+        if span < W * min_span:
+            continue
+        ink_frac = runs.sum() / max(1, span)
+        if ink_frac < 0.25 or ink_frac > 0.85:
+            continue
+        out.append((float(starts[0]), float(y), float(ends[-1]), float(y)))
+    # 垂直
+    colsum = m.sum(axis=0)
+    for x in range(1, W - 1):
+        if colsum[x] < H * min_span * 0.3:
+            continue
+        band = m[:, x - 1] | m[:, x] | m[:, x + 1]
+        d = np.diff(band.astype(np.int8))
+        starts = np.where(d == 1)[0] + 1
+        ends = np.where(d == -1)[0] + 1
+        if band[0]:
+            starts = np.r_[0, starts]
+        if band[-1]:
+            ends = np.r_[band.size - 1]
+        if len(starts) < min_runs:
+            continue
+        runs = ends - starts
+        if float(np.median(runs)) > max_run:
+            continue
+        span = ends[-1] - starts[0]
+        if span < H * min_span:
+            continue
+        ink_frac = runs.sum() / max(1, span)
+        if ink_frac < 0.25 or ink_frac > 0.85:
+            continue
+        out.append((float(x), float(starts[0]), float(x), float(ends[-1])))
+    # 相邻行/列去重（线宽 2~3px 会命中多行）
+    out.sort()
+    ded = []
+    for s in out:
+        horiz = abs(s[3] - s[1]) < 2
+        if ded:
+            p = ded[-1]
+            ph = abs(p[3] - p[1]) < 2
+            if ph == horiz:
+                if horiz and abs(s[1] - p[1]) <= 2 and abs(s[0] - p[0]) < 80:
+                    continue
+                if (not horiz) and abs(s[0] - p[0]) <= 2 and abs(s[1] - p[1]) < 80:
+                    continue
+        ded.append(s)
+    return ded
+
+
+def trim_grid_to_orthogonal(segs, cls, h_levels, v_levels, margin=150.0):
+    """grid 线裁到"正交 grid 轴覆盖范围 ± margin"。
+
+    取证(001)：参考 grid 竖线止于建筑主体(y 275~1518)，渲染轴线伸到气泡(y 96~1699)，
+    候选自覆盖率 0.78<0.85 判 0。用**正交方向已确认的等间距轴集合**的范围来裁
+    （001 横轴 y=484/765/1073/1354 → 裁到 334~1504，双向覆盖 0.94）。
+    此前用 wall 包围盒/交点裁都被外围尺寸线污染，正交 grid 轴是干净锚。
+    """
+    if not h_levels or not v_levels:
+        return segs
+    hy = sorted(h_levels)
+    vx = sorted(v_levels)
+    out = []
+    for s, c in zip(segs, cls):
+        if c != "grid":
+            out.append(s)
+            continue
+        x1, y1, x2, y2 = s
+        if abs(x1 - x2) < 3:  # 竖线：按横轴 y 范围裁
+            lo, hi = hy[0] - margin, hy[-1] + margin
+            a, b = max(min(y1, y2), lo), max(max(y1, y2), hi)
+            a, b = max(min(y1, y2), lo), min(max(y1, y2), hi)
+            if b - a >= 100:
+                out.append((x1, a, x2, b))
+            else:
+                out.append(s)
+        elif abs(y1 - y2) < 3:  # 横线：按竖轴 x 范围裁
+            lo, hi = vx[0] - margin, vx[-1] + margin
+            a, b = max(min(x1, x2), lo), min(max(x1, x2), hi)
+            if b - a >= 100:
+                out.append((a, y1, b, y2))
+            else:
+                out.append(s)
+        else:
+            out.append(s)
+    return out
 
 
 def label_glass(segs, cls, min_gap=2.0, max_gap=13.0, min_len=25, max_len=200):
@@ -714,6 +832,30 @@ def run_one(png, out, thresh=160, ocr=True):
     segs = merge_segments(segs)
     circles = detect_circles(line_img)
     line_cls, circle_cls = classify(segs, circles, W, H)
+    segs = trim_grid_to_orthogonal(
+        segs, line_cls, getattr(classify, "h_levels", set()), getattr(classify, "v_levels", set())
+    )
+    # 点划线直扫（R&D 留档，实测停用）：grid 略起（010 0.28）但整行噪声把 IoU
+    # 0.695->0.52、mean 0.412->0.341 —— 密集家具/文字行也会命中"多段短run"图案。
+    # dash = detect_dash_lines(ink)
+    dash = []
+    keep = []
+    for s, c in zip(segs, line_cls):
+        if c == "grid":
+            sh = abs(s[3] - s[1]) < 2
+            for d in dash:
+                dh = abs(d[3] - d[1]) < 2
+                if dh == sh:
+                    if sh and abs((s[1] + s[3]) / 2 - d[1]) <= 6:
+                        break
+                    if (not sh) and abs((s[0] + s[2]) / 2 - d[0]) <= 6:
+                        break
+            else:
+                keep.append((s, c))
+        else:
+            keep.append((s, c))
+    segs = [k[0] for k in keep] + dash
+    line_cls = [k[1] for k in keep] + ["grid"] * len(dash)
     # 柱 = 小闭合矩形的 4 条边。**重标注已有线段**（不新增，避免重合线违反"只画一次"、
     # 也避免重复候选拉低 precision）。仅当检出的柱数 >= min_count 才启用（户型图不触发）。
     # lattice 门实测：杀真柱多于杀家具（005 0.213->0、008 0.457->0.171），关闭；
