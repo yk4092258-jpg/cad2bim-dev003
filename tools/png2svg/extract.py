@@ -306,6 +306,58 @@ def classify(segs, circles, W, H):
     return out, cls_c
 
 
+def trim_grid_to_core(segs, cls):
+    # 未接入 run_one：wall 类被外围尺寸线污染（长横线），首末 40px 内总有 wall 点 → 实际不裁。留作 R&D 参考。
+    """把 grid 线裁到"与主体墙有交"的范围。
+
+    取证（001）：参考件 grid 竖线止于建筑主体 (y 275~1518)，而渲染轴线伸到
+    轴号气泡 (y 96~1699) —— 不裁则候选自身覆盖率 0.78<0.85，grid F1 恒 0。
+    第一版用 wall 包围盒百分位裁剪无效（外围尺寸线也是长 wall 线，包围盒=全幅），
+    改为：沿线每 5px 采样，保留"距任一 wall 线 <=40px"的首末交点之间。
+    """
+    from scipy.spatial import cKDTree  # noqa: PLC0415
+
+    wp = []
+    for s, c in zip(segs, cls):
+        if c != "wall":
+            continue
+        L = math.hypot(s[2] - s[0], s[3] - s[1])
+        n = max(2, min(400, int(L / 10) + 1))
+        t = np.linspace(0, 1, n)[:, None]
+        a = np.array([s[0], s[1]])
+        b = np.array([s[2], s[3]])
+        wp.append(a + (b - a) * t)
+    if not wp:
+        return segs
+    wt = cKDTree(np.vstack(wp))
+    out = []
+    for s, c in zip(segs, cls):
+        if c != "grid":
+            out.append(s)
+            continue
+        x1, y1, x2, y2 = s
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 40:
+            out.append(s)
+            continue
+        n = max(2, int(L / 5))
+        ts = np.linspace(0, 1, n)
+        px = x1 + (x2 - x1) * ts
+        py = y1 + (y2 - y1) * ts
+        d, _ = wt.query(np.stack([px, py], axis=1), k=1)
+        hit = np.where(d <= 40.0)[0]
+        if len(hit) < 2:
+            out.append(s)
+            continue
+        lo, hi = hit[0] / (n - 1), hit[-1] / (n - 1)
+        # 两端各留 15px 余量（参考件轴线略伸出首末墙）
+        m = 15.0 / L
+        lo, hi = max(0.0, lo - m), min(1.0, hi + m)
+        out.append((x1 + (x2 - x1) * lo, y1 + (y2 - y1) * lo,
+                    x1 + (x2 - x1) * hi, y1 + (y2 - y1) * hi))
+    return out
+
+
 def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
     parts = [
         '<?xml version="1.0" encoding="utf-8"?>',

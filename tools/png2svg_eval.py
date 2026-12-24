@@ -270,21 +270,26 @@ def _rep(geom):
     return np.asarray(geom, dtype=float).mean(axis=0)
 
 
-def _samples(geom, n=24):
-    """几何 -> 采样点集（circle 取圆周；线/折线等距采样）。"""
+def _samples(geom, step=2.0, nmax=400):
+    """几何 -> 按固定空间步长(2px)的采样点集。
+
+    关键：必须按**空间密度**采样，不能按固定点数。否则长线（grid/wall 上千 px）
+    若只用 24 点，相邻样本间距 ~70px，即便两根线完全重合，样本点也相距 >4px，
+    会把命中误判为 0（本 bug 曾把 grid/wall 的 F1 系统性压成 0）。
+    """
     if isinstance(geom, tuple) and len(geom) == 4 and isinstance(geom[0], str):
         _, cx, cy, r = geom
+        n = int(min(nmax, max(16, round(2 * math.pi * r / step))))
         t = np.linspace(0, 2 * math.pi, n, endpoint=False)
         return np.stack([cx + r * np.cos(t), cy + r * np.sin(t)], axis=1)
     pts = np.asarray(geom, dtype=float)
-    if len(pts) == 2:
-        t = np.linspace(0, 1, n)[:, None]
-        return pts[0] + (pts[1] - pts[0]) * t
     if len(pts) < 2:
         return pts[:1] if len(pts) else np.zeros((1, 2))
     seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-    s = np.concatenate([[0], np.cumsum(seg)])
-    ts = np.linspace(0, s[-1], n)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    total = s[-1]
+    n = int(min(nmax, max(2, round(total / step) + 1)))
+    ts = np.linspace(0, total, n)
     return np.stack([np.interp(ts, s, pts[:, 0]), np.interp(ts, s, pts[:, 1])], axis=1)
 
 
