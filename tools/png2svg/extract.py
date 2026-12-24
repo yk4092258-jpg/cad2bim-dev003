@@ -301,6 +301,56 @@ def classify(segs, circles, W, H):
             out.append("annotation")
         else:
             out.append("wall")
+
+    # 楼梯（v6 曾在坏采样评测器下测得 0，评测器修好后重试）：
+    # >=5 条同向、等距(8~45px, CV<=0.35)、互相重叠>=60% 的 40~500px 线段
+    def overlap_frac(a, b):
+        if abs(a[1] - a[3]) <= abs(a[0] - a[2]):
+            lo = max(min(a[0], a[2]), min(b[0], b[2]))
+            hi = min(max(a[0], a[2]), max(b[0], b[2]))
+            lb = max(1e-9, min(abs(a[2] - a[0]), abs(b[2] - b[0])))
+        else:
+            lo = max(min(a[1], a[3]), min(b[1], b[3]))
+            hi = min(max(a[1], a[3]), max(b[1], b[3]))
+            lb = max(1e-9, min(abs(a[3] - a[1]), abs(b[3] - b[1])))
+        return max(0.0, hi - lo) / lb
+
+    # 分组键 = 沿踏步方向的中心（横踏步堆叠方向是 y，则按 x 中心分桶），
+    # 组内按堆叠坐标排序找等距连续段。
+    by_dir = {}
+    for i, s in enumerate(segs):
+        if out[i] not in ("annotation", "wall"):
+            continue
+        L = math.hypot(s[2] - s[0], s[3] - s[1])
+        if not (40 <= L <= 500):
+            continue
+        horiz = abs(s[3] - s[1]) <= abs(s[2] - s[0])  # 线段近水平
+        along = (s[0] + s[2]) / 2 if horiz else (s[1] + s[3]) / 2  # 沿踏步方向中心
+        stack = (s[1] + s[3]) / 2 if horiz else (s[0] + s[2]) / 2  # 堆叠方向坐标
+        by_dir.setdefault((horiz, int(round(along / 25))), []).append((stack, i))
+    for (_horiz, _b), items in by_dir.items():
+        if len(items) < 5:
+            continue
+        items.sort()
+        run = [items[0]]
+        groups = []
+        for k in range(1, len(items)):
+            d = items[k][0] - items[k - 1][0]
+            if 8 <= d <= 45 and overlap_frac(segs[items[k - 1][1]], segs[items[k][1]]) >= 0.6:
+                run.append(items[k])
+            else:
+                if len(run) >= 5:
+                    groups.append(run)
+                run = [items[k]]
+        if len(run) >= 5:
+            groups.append(run)
+        for g in groups:
+            poss = [it[0] for it in g]
+            gaps = np.diff(poss)
+            if len(gaps) < 4 or float(np.std(gaps) / max(1e-9, np.mean(gaps))) > 0.35:
+                continue
+            for _p, i in g:
+                out[i] = "stairs"
     # 圆：等半径成簇 = 轴号气泡 = grid
     cls_c = ["grid"] * len(circles)
     return out, cls_c
