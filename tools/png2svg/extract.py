@@ -324,7 +324,7 @@ def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0, axis_gap_tol=8.0
     out.sort(key=ln, reverse=True)
     kept = []
     for s in out:
-        if ln(s) < 6:
+        if ln(s) < 6:  # A/B 12 无增益(002 0.2618->0.2619)，保 6
             continue
         drop = False
         x1, y1, x2, y2 = s
