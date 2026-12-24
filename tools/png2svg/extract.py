@@ -24,6 +24,44 @@ import numpy as np
 
 W_LINE = 1.5
 
+_OCR = None
+
+
+def get_ocr():
+    """RapidOCR 单例（onnx，随包带中文模型，无 torch）。缺包时返回 None。"""
+    global _OCR
+    if _OCR is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # noqa: PLC0415
+            _OCR = RapidOCR()
+        except Exception:  # noqa: BLE001
+            _OCR = False
+    return _OCR or None
+
+
+def detect_text(png, min_score=0.45):
+    """OCR -> [(x_left_baseline, y_baseline, height, text), ...]
+
+    锚点口径对齐参考件：text-anchor=start + dominant-baseline=baseline，
+    即 (框左缘, 框底-小写降部)。字号用渲染框高（评测器只按 0.5~2.0 倍校验）。
+    """
+    ocr = get_ocr()
+    if ocr is None:
+        return []
+    result, _ = ocr(png)
+    out = []
+    for box, txt, score in (result or []):
+        try:
+            if float(score) < min_score:
+                continue
+        except (TypeError, ValueError):
+            continue
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        h = max(ys) - min(ys)
+        out.append((min(xs), max(ys) - 0.15 * h, h, str(txt).strip()))
+    return out
+
 
 def load_ink(path, thresh=160):
     img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
@@ -264,7 +302,7 @@ def classify(segs, circles, W, H):
     return out, cls_c
 
 
-def to_svg(W, H, lines, line_cls, circles, circle_cls):
+def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
     parts = [
         '<?xml version="1.0" encoding="utf-8"?>',
         '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (W, H, W, H),
@@ -275,11 +313,16 @@ def to_svg(W, H, lines, line_cls, circles, circle_cls):
     for (cx, cy, r), c in zip(circles, circle_cls):
         parts.append('<circle stroke="black" stroke-width="%g" fill="none" data-semantic-name="%s" '
                      'cx="%.2f" cy="%.2f" r="%.2f" />' % (W_LINE, c, cx, cy, r))
+    for (x, y, fs, s) in texts:
+        esc = (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+        parts.append('<text x="%.2f" y="%.2f" font-size="%.2f" font-family="FangSong" '
+                     'fill="rgb(0,0,0)" stroke="None" text-anchor="start" '
+                     'dominant-baseline="baseline">%s</text>' % (x, y, max(6.0, fs), esc))
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
 
 
-def run_one(png, out, thresh=160):
+def run_one(png, out, thresh=160, ocr=True):
     img, ink = load_ink(png, thresh)
     H, W = ink.shape
     line_img, cols, nremoved, nglyph = split_components(ink)
@@ -301,10 +344,11 @@ def run_one(png, out, thresh=160):
         col_cls += ["concrete_column"] * 4
     segs = list(segs) + col_segs
     line_cls = list(line_cls) + col_cls
+    texts = detect_text(png) if ocr else []
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
-        f.write(to_svg(W, H, segs, line_cls, circles, circle_cls))
-    return W, H, len(segs), len(circles), len(cols), nglyph
+        f.write(to_svg(W, H, segs, line_cls, circles, circle_cls, texts))
+    return W, H, len(segs), len(circles), len(cols), nglyph, len(texts)
 
 
 def main():
@@ -314,6 +358,7 @@ def main():
     ap.add_argument("--all", help="题目根目录（含 001/input/drawing.png）")
     ap.add_argument("--cand", help="--all 的输出目录（写 <题号>.svg）")
     ap.add_argument("--thresh", type=int, default=160)
+    ap.add_argument("--no-ocr", action="store_true", help="跳过文字 OCR（快速回归几何用）")
     args = ap.parse_args()
 
     if args.all:
@@ -322,16 +367,16 @@ def main():
             if not (os.path.isdir(os.path.join(args.all, q)) and os.path.isfile(png)):
                 continue
             out = os.path.join(args.cand or "artifacts/cand", q + ".svg")
-            W, H, nl, nc, ncol, nglyph = run_one(png, out, args.thresh)
-            print("%s %dx%d lines=%d circles=%d cols=%d glyphs=%d -> %s"
-                  % (q, W, H, nl, nc, ncol, nglyph, out))
+            W, H, nl, nc, ncol, nglyph, ntext = run_one(png, out, args.thresh, ocr=not args.no_ocr)
+            print("%s %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d -> %s"
+                  % (q, W, H, nl, nc, ncol, nglyph, ntext, out))
         return
     if not args.png or not args.out:
         ap.print_help()
         sys.exit(2)
-    W, H, nl, nc, ncol, nglyph = run_one(args.png, args.out, args.thresh)
-    print("png %dx%d lines=%d circles=%d cols=%d glyphs=%d -> %s"
-          % (W, H, nl, nc, ncol, nglyph, args.out))
+    W, H, nl, nc, ncol, nglyph, ntext = run_one(args.png, args.out, args.thresh, ocr=not args.no_ocr)
+    print("png %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d -> %s"
+          % (W, H, nl, nc, ncol, nglyph, ntext, args.out))
 
 
 if __name__ == "__main__":

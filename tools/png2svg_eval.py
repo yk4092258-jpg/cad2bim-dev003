@@ -26,6 +26,14 @@ TOL = 4.0
 ALLOWED = {"line", "path", "circle", "text"}
 
 
+def _norm_text(s):
+    """官方口径的文字归一：Φ/φ/Ø/ø/⌀/%%131 互通；空白全删（6 B 25 == 6B25）。"""
+    s = (s or "").replace("%%131", "Φ")
+    for ch in "φØø⌀":
+        s = s.replace(ch, "Φ")
+    return re.sub(r"\s+", "", s)
+
+
 def _num(s):
     try:
         return float(s)
@@ -354,12 +362,13 @@ def evaluate_one(ref_path, cand_path):
     used = set()
     for r in ref_text:
         _, rx, ry, rtxt, rfs = r["geom"]
+        rkey = _norm_text(rtxt)
         best, bd = None, 1e9
         for j, c in enumerate(cand_text):
             if j in used:
                 continue
             _, cx, cy, ctxt, _ = c["geom"]
-            if ctxt.strip() != rtxt.strip():
+            if _norm_text(ctxt) != rkey:
                 continue
             d = math.hypot(rx - cx, ry - cy)
             if d < bd:
