@@ -624,6 +624,15 @@ def label_elevators(segs, cls, diag_segs, min_side=35, max_side=220):
 BEAM_LABEL_RE = re.compile(r"^[A-Z]{1,5}L\s?\d+", re.I)  # 平法梁号：(前缀)+梁类型字母+L+编号（XZGL2/KL21/L3）
 
 
+def beam_label_count(texts):
+    """OCR 文本中平法编号条数（结构图信号，柱类启用门用）。"""
+    n = 0
+    for (x, y, h, s) in texts:
+        if BEAM_LABEL_RE.match(re.sub(r"\s+", "", s)):
+            n += 1
+    return n
+
+
 def label_beams(segs, cls, texts):
     """结构图梁 = 平行双线对 + 附近(或压在线上)的梁编号文字(KL21(4A) 等)。
 
@@ -858,11 +867,17 @@ def run_one(png, out, thresh=160, ocr=True):
             keep.append((s, c))
     segs = [k[0] for k in keep] + dash
     line_cls = [k[1] for k in keep] + ["grid"] * len(dash)
+    texts = detect_text(png) if ocr else []
     # 柱 = 小闭合矩形的 4 条边。**重标注已有线段**（不新增，避免重合线违反"只画一次"、
     # 也避免重复候选拉低 precision）。仅当检出的柱数 >= min_count 才启用（户型图不触发）。
     # lattice 门实测：杀真柱多于杀家具（005 0.213->0、008 0.457->0.171），关闭；
-    # 原子重标（4 边全对）保留（001 误报 57->12 且 006/008 高分保住）。
+    # R8 再试"OCR 平法编号>=10 结构图门"：预测表显示 005/006/010 nlabels=0
+    # （它们的梁号 OCR 读不出正则形态），会误杀 006 col F1 0.71 → 也关闭，保 rects>=10。
+    # nlabels = beam_label_count(texts)
+    # structural = (nlabels >= 10) if texts else True
     rects = detect_rectangles(line_img, lattice=False)
+    # if not structural and len(rects) < 30:
+    #     rects = []
     ncol = 0
     if rects:
         segs_np = np.array([[ (s[0]+s[2])/2, (s[1]+s[3])/2 ] for s in segs])
@@ -886,7 +901,6 @@ def run_one(png, out, thresh=160, ocr=True):
     # glass 错类，净收益 0.4115->0.4112（负）。停用，保留函数待更准判据。
     # nglass = label_glass(segs, line_cls)
     label_elevators(segs, line_cls, diag)
-    texts = detect_text(png) if ocr else []
     label_beams(segs, line_cls, texts)
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
