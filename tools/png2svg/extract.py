@@ -404,6 +404,116 @@ def classify(segs, circles, W, H):
     return out, cls_c
 
 
+def label_glass(segs, cls, min_gap=2.0, max_gap=13.0, min_len=25, max_len=200):
+    return _label_glass(segs, cls, min_gap, max_gap, min_len, max_len)
+
+
+def _label_glass(segs, cls, min_gap=2.0, max_gap=13.0, min_len=25, max_len=200):
+    """紧贴平行双线组(间距2~13px, 长25~200, 重叠>=0.7) -> glass。
+
+    取证(001)：参考 glass 线长中位 59px，水平 glass y 层级间距 1~13px（窗线成对紧贴）。
+    与 wall 的区分：墙双线间距 ~20-30px，玻璃 ~2-13px。仅重标 wall/annotation 现有线。
+    """
+    groups = {}
+    for i, s in enumerate(segs):
+        if cls[i] not in ("wall", "annotation"):
+            continue
+        L = math.hypot(s[2] - s[0], s[3] - s[1])
+        if not (min_len <= L <= max_len):
+            continue
+        horiz = abs(s[3] - s[1]) <= abs(s[2] - s[0])
+        pos = (s[1] + s[3]) / 2 if horiz else (s[0] + s[2]) / 2
+        along = (s[0] + s[2]) / 2 if horiz else (s[1] + s[3]) / 2
+        groups.setdefault((horiz, int(along // 40)), []).append((pos, i))
+    n = 0
+    for _k, items in groups.items():
+        items.sort()
+        used = set()
+        for a in range(len(items)):
+            if items[a][1] in used:
+                continue
+            for b in range(a + 1, len(items)):
+                if items[b][1] in used:
+                    continue
+                d = abs(items[b][0] - items[a][0])
+                if d > max_gap:
+                    break
+                if d < min_gap:
+                    continue
+                sa, sb = segs[items[a][1]], segs[items[b][1]]
+                horiz = items[a][0] != items[b][0] and abs(sa[1] - sa[3]) <= abs(sa[0] - sa[2])
+                if horiz:
+                    lo = max(min(sa[0], sa[2]), min(sb[0], sb[2]))
+                    hi = min(max(sa[0], sa[2]), max(sb[0], sb[2]))
+                    lb = max(1e-9, min(abs(sa[2] - sa[0]), abs(sb[2] - sb[0])))
+                else:
+                    lo = max(min(sa[1], sa[3]), min(sb[1], sb[3]))
+                    hi = min(max(sa[1], sa[3]), max(sb[1], sb[3]))
+                    lb = max(1e-9, min(abs(sa[3] - sa[1]), abs(sb[3] - sb[1])))
+                if (hi - lo) / lb >= 0.7:
+                    cls[items[a][1]] = cls[items[b][1]] = "glass"
+                    used.add(items[a][1])
+                    used.add(items[b][1])
+                    n += 2
+    return n
+
+
+def label_elevators(segs, cls, diag_segs, min_side=35, max_side=220):
+    """电梯井 = 矩形框 + 内部两条对角线(X)。把框 4 边重标为 elevator。
+
+    diag_segs: 斜线段（Hough 里角度离轴 >8° 的那批）。判据：斜线段中点落在框内
+    且两端接近框角（±15px）。CAD 图例里带 X 的方框几乎只有电梯井，误报面小。
+    """
+    # 用轴对齐线围框：找 上/下/左/右 四边
+    hs = [(min(s[0], s[2]), min(s[1], s[3]), max(s[0], s[2]), max(s[1], s[3]), i)
+          for i, s in enumerate(segs) if abs(s[3] - s[1]) < 2]
+    vs = [(min(s[0], s[2]), min(s[1], s[3]), max(s[0], s[2]), max(s[1], s[3]), i)
+          for i, s in enumerate(segs) if abs(s[2] - s[0]) < 2]
+    from scipy.spatial import cKDTree  # noqa: PLC0415
+    if not diag_segs:
+        return 0
+    dmid = np.array([[(d[0] + d[2]) / 2, (d[1] + d[3]) / 2] for d in diag_segs])
+    n = 0
+    for x1, y1, x2, y2, i in hs:
+        w, hgt = x2 - x1, 0.0
+        # 找同 x 跨度、在其下方 35~220px 的另一水平线
+        for X1, Y1, X2, Y2, j in hs:
+            if j == i or Y1 - y2 < min_side or Y1 - y2 > max_side:
+                continue
+            if abs(X1 - x1) > 8 or abs(X2 - x2) > 8:
+                continue
+            hh = Y1 - y2
+            # 左右竖边
+            l = [k for (vx1, vy1, vx2, vy2, k) in vs
+                 if abs(vx1 - x1) <= 6 and vy1 >= y1 - 6 and vy2 <= Y2 + 6 and vy2 - vy1 >= hh * 0.7]
+            r = [k for (vx1, vy1, vx2, vy2, k) in vs
+                 if abs(vx1 - x2) <= 6 and vy1 >= y1 - 6 and vy2 <= Y2 + 6 and vy2 - vy1 >= hh * 0.7]
+            if not l or not r:
+                continue
+            # 对角线证据：>=2 条斜线**接近角到角**（007 教训：只查中点在框内会把
+            # 楼梯扶手斜线/支撑斜线当电梯 X，61 个误报）。端点距角 <=20px 才算。
+            def corner_span(d):
+                cands = ((x1, y2), (x2, Y1))  # 左上/右下
+                cands2 = ((x1, Y1), (x2, y2))  # 左下/右上
+                p, q = (d[0], d[1]), (d[2], d[3])
+                for c0, c1 in (cands, cands2):
+                    if ((math.hypot(p[0]-c0[0], p[1]-c0[1]) <= 20 and
+                         math.hypot(q[0]-c1[0], q[1]-c1[1]) <= 20) or
+                        (math.hypot(q[0]-c0[0], q[1]-c0[1]) <= 20 and
+                         math.hypot(p[0]-c1[0], p[1]-c1[1]) <= 20)):
+                        return True
+                return False
+            inside = sum(1 for d in diag_segs
+                         if x1 + 5 < (d[0] + d[2]) / 2 < x2 - 5
+                         and y2 + 5 < (d[1] + d[3]) / 2 < Y1 - 5
+                         and corner_span(d))
+            if inside >= 2:
+                for k in [i, j, l[0], r[0]]:
+                    cls[k] = "elevator"
+                n += 1
+    return n
+
+
 def trim_grid_to_core(segs, cls):
     # 未接入 run_one：wall 类被外围尺寸线污染（长横线），首末 40px 内总有 wall 点 → 实际不裁。留作 R&D 参考。
     """把 grid 线裁到"与主体墙有交"的范围。
@@ -514,6 +624,10 @@ def run_one(png, out, thresh=160, ocr=True):
                 for j in set(hits):
                     line_cls[j] = "concrete_column"
                 ncol += 1
+    # glass 双线对实测：003 0.30 / 005 0.11 得分，但其余题把 wall/annotation 好线偷成
+    # glass 错类，净收益 0.4115->0.4112（负）。停用，保留函数待更准判据。
+    # nglass = label_glass(segs, line_cls)
+    label_elevators(segs, line_cls, diag)
     cols = [(0, 0, 0, 0)] * ncol  # 仅用于回显计数
     texts = detect_text(png) if ocr else []
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
