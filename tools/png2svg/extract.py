@@ -150,6 +150,10 @@ def detect_morph_lines(ink, min_len=10):
 
 
 def detect_circles(ink):
+    return _detect_circles(ink)
+
+
+def _detect_circles(ink):
     """只保留同半径成簇的圆（轴号气泡/钢筋点），其余视为噪声。"""
     blur = cv2.GaussianBlur(ink, (3, 3), 0)
     raw = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, dp=1, minDist=25,
@@ -184,6 +188,50 @@ def detect_circles(ink):
             seen.add(key)
             out.append((float(x), float(y), r_med))
     return out
+
+
+def detect_rectangles(line_img, min_side=8, max_side=95, min_count=10, lattice=True):
+    """检测小闭合矩形（结构图柱）。返回 [(x,y,w,h), ...]；数量 < min_count 视为非结构图 → 空。
+
+    取证：参考件 concrete_column = 4 条线围成的小矩形（009~37x32、010~10x10、006~18x60），
+    出现在 8/10 题、2241 件，是 annotation/wall 之外最高价值类别。
+    min_count 门：户型图(001-003)也有小矩形(家具)，但柱数量少；结构图柱成网格状大量出现。
+    lattice 门（R5 取证新增）：001-004 户型图误报 52~119 个"柱"（家具），F1=0 拖垮宏平均。
+    真柱阵的中心点必须呈格阵：x 向 >=3 个簇 且 y 向 >=3 个簇（15px 内算同簇）。
+    """
+    m = (line_img > 0).astype(np.uint8)
+    # 闭运算把柱 4 条边的抗锯齿小缝连上
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+    cnts, _ = cv2.findContours(m, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    rects = []
+    for c in cnts:
+        x, y, w, h, a = *cv2.boundingRect(c), cv2.contourArea(c)
+        if not (min_side <= w <= max_side and min_side <= h <= max_side):
+            continue
+        if w * h < min_side * min_side:
+            continue
+        peri = cv2.arcLength(c, True)
+        approx = cv2.approxPolyDP(c, 0.03 * peri, True)
+        fill = a / max(1, w * h)
+        # 4 角近似矩形，或填充率高的实心块（hatched 柱）
+        if (len(approx) == 4 and fill >= 0.55) or fill >= 0.85:
+            rects.append((float(x), float(y), float(w), float(h)))
+    if len(rects) < min_count:
+        return []
+    if lattice:
+        cx = sorted((r[0] + r[2] / 2) for r in rects)
+        cy = sorted((r[1] + r[3] / 2) for r in rects)
+
+        def clusters(vals, tol=15.0):
+            k = 1
+            for i in range(1, len(vals)):
+                if vals[i] - vals[i - 1] > tol:
+                    k += 1
+            return k
+
+        if clusters(cx) < 3 or clusters(cy) < 3:
+            return []
+    return rects
 
 
 def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0, axis_gap_tol=8.0):
@@ -442,14 +490,31 @@ def run_one(png, out, thresh=160, ocr=True):
     segs = merge_segments(segs)
     circles = detect_circles(line_img)
     line_cls, circle_cls = classify(segs, circles, W, H)
-    # 实心方块 -> 柱（拆成 4 条 line，几何禁用矩形元素）
-    col_segs, col_cls = [], []
-    for (x, y, w, h) in cols:
-        col_segs += [(x, y, x + w, y), (x + w, y, x + w, y + h),
-                     (x + w, y + h, x, y + h), (x, y + h, x, y)]
-        col_cls += ["concrete_column"] * 4
-    segs = list(segs) + col_segs
-    line_cls = list(line_cls) + col_cls
+    # 柱 = 小闭合矩形的 4 条边。**重标注已有线段**（不新增，避免重合线违反"只画一次"、
+    # 也避免重复候选拉低 precision）。仅当检出的柱数 >= min_count 才启用（户型图不触发）。
+    # lattice 门实测：杀真柱多于杀家具（005 0.213->0、008 0.457->0.171），关闭；
+    # 原子重标（4 边全对）保留（001 误报 57->12 且 006/008 高分保住）。
+    rects = detect_rectangles(line_img, lattice=False)
+    ncol = 0
+    if rects:
+        segs_np = np.array([[ (s[0]+s[2])/2, (s[1]+s[3])/2 ] for s in segs])
+        used = set()
+        for (x, y, w, h) in rects:
+            edges = [((x, y, x + w, y), "h"), ((x + w, y, x + w, y + h), "v"),
+                     ((x + w, y + h, x, y + h), "h"), ((x, y + h, x, y), "v")]
+            hits = []
+            for (ex1, ey1, ex2, ey2), orient in edges:
+                mx, my = (ex1 + ex2) / 2, (ey1 + ey2) / 2
+                d = np.hypot(segs_np[:, 0] - mx, segs_np[:, 1] - my)
+                j = int(np.argmin(d))
+                if d[j] <= 3.0:
+                    hits.append(j)
+            # 实测：hit==4 原子版比 hit>=3 版 mean 低 0.002（丢真柱边更多），保留 >=3。
+            if len(hits) >= 3:
+                for j in set(hits):
+                    line_cls[j] = "concrete_column"
+                ncol += 1
+    cols = [(0, 0, 0, 0)] * ncol  # 仅用于回显计数
     texts = detect_text(png) if ocr else []
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
