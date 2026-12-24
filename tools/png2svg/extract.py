@@ -882,25 +882,38 @@ def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
 
 
 def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
-    # allow_rotate 默认关：002 是唯一旋转图(~15°)，但 warp+逆旋后 002 反而 0.262->0.247
-    # （插值/对齐误差 > 收益），且逆变换算已验证正确 → 净负，保留代码但默认不启用。
+    # R12：线段空间旋转（无插值）已实现且方向约定验证过；002 A/B：
+    # 规范系 cat 0.043->0.052 但 Hough-only 提取召回远低于形态学，IoU 0.366->0.329，
+    # 净 0.262->0.243/0.230 两轮均负 → 默认关。将来若做"形态学+旋转双通道并集"再开。
     img, ink = load_ink(png, thresh)
     H, W = ink.shape
     cx0, cy0 = W / 2.0, H / 2.0
+    line_img, cols, nremoved, nglyph = split_components(ink)
     th = dominant_rotation(ink) if allow_rotate else 0.0
-    if abs(th) >= 2.0:
-        M = cv2.getRotationMatrix2D((cx0, cy0), th, 1.0)
-        work = cv2.warpAffine(ink, M, (W, H), flags=cv2.INTER_NEAREST, borderValue=0)
+    if abs(th) < 2.0:
+        th = 0.0
+    if th == 0.0:
+        mseg, hmask, vmask = detect_morph_lines(line_img)
+        hseg = detect_lines(line_img)
+
+        def _ang(s):
+            return math.degrees(math.atan2(s[3] - s[1], s[2] - s[0])) % 180.0
+        diag = [s for s in hseg if min(_ang(s), abs(_ang(s) - 90), abs(_ang(s) - 180)) > 8]
+        segs = mseg + diag
     else:
-        th, work = 0.0, ink
-    line_img, cols, nremoved, nglyph = split_components(work)
-    mseg, hmask, vmask = detect_morph_lines(line_img)
-    hseg = detect_lines(line_img)
-    # Hough 只保留斜线（>8°），轴对齐一律用形态学结果（无重边、无碎片）
-    def _ang(s):
-        return math.degrees(math.atan2(s[3] - s[1], s[2] - s[0])) % 180.0
-    diag = [s for s in hseg if min(_ang(s), abs(_ang(s) - 90), abs(_ang(s) - 180)) > 8]
-    segs = mseg + diag
+        # 线段空间规范化的代价：Hough 在斜栅格线上会断成多段，靠 merge 重接；
+        # 形态学轴对齐提取在斜图上无效，跳过。
+        hseg = detect_lines(line_img, min_len=10, max_gap=12, thresh=16)
+        can = []
+        for s in hseg:
+            x1, y1 = _rot_pt(s[0], s[1], th, cx0, cy0, inverse=True)
+            x2, y2 = _rot_pt(s[2], s[3], th, cx0, cy0, inverse=True)
+            can.append((x1, y1, x2, y2))
+
+        def _angc(s):
+            return math.degrees(math.atan2(s[3] - s[1], s[2] - s[0])) % 180.0
+        diag = [s for s in can if min(_angc(s), abs(_angc(s) - 90), abs(_angc(s) - 180)) > 8]
+        segs = can
     segs = merge_segments(segs)
     circles = detect_circles(line_img)
     line_cls, circle_cls = classify(segs, circles, W, H)
@@ -940,7 +953,7 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
     # if not structural and len(rects) < 30:
     #     rects = []
     ncol = 0
-    if rects:
+    if rects and th == 0.0:
         segs_np = np.array([[ (s[0]+s[2])/2, (s[1]+s[3])/2 ] for s in segs])
         used = set()
         for (x, y, w, h) in rects:
@@ -962,19 +975,17 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
     # glass 错类，净收益 0.4115->0.4112（负）。停用，保留函数待更准判据。
     # nglass = label_glass(segs, line_cls)
     label_elevators(segs, line_cls, diag)
-    label_beams(segs, line_cls, texts)
-    if abs(th) >= 2.0:
+    if th == 0.0:
+        # 柱矩形与梁文字都在画布系；旋转模式下 segs 还在规范系，跳过（002 本就 nlabels=0）
+        label_beams(segs, line_cls, texts)
+    if th != 0.0:
+        # 规范系 → 画布系（方向约定见 _rot_sign.py 验证：inverse=False 回到原系）
         inv = []
         for s in segs:
-            x1, y1 = _rot_pt(s[0], s[1], th, cx0, cy0, inverse=True)
-            x2, y2 = _rot_pt(s[2], s[3], th, cx0, cy0, inverse=True)
+            x1, y1 = _rot_pt(s[0], s[1], th, cx0, cy0, inverse=False)
+            x2, y2 = _rot_pt(s[2], s[3], th, cx0, cy0, inverse=False)
             inv.append((x1, y1, x2, y2))
         segs = inv
-        inc = []
-        for (ccx, ccy, r) in circles:
-            px, py = _rot_pt(ccx, ccy, th, cx0, cy0, inverse=True)
-            inc.append((px, py, r))
-        circles = inc
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(to_svg(W, H, segs, line_cls, circles, circle_cls, texts))
