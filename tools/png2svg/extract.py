@@ -159,6 +159,58 @@ def detect_lines(ink, min_len=12, max_gap=25, thresh=28):
     return out
 
 
+def dominant_rotation(ink, max_deg=25.0, step=0.5, min_gain=0.35):
+    """检测整图主旋转角（002 取证：图纸相对画布转了 ~10°，轴对齐假设全线失效）。
+
+    HoughLinesP 采样线段，长度加权角度；扫 θ∈[-max_deg,max_deg]，
+    统计"角度+θ 离 0/90 轴 <1.5°"的长度和；若最佳 θ 相对 θ=0 提升 >=min_gain 则返回。
+    """
+    lines = cv2.HoughLinesP(ink, 1, math.pi / 360, threshold=40,
+                            minLineLength=60, maxLineGap=6)
+    if lines is None:
+        return 0.0
+    acc = []
+    for l in np.asarray(lines).reshape(-1, 4):
+        x1, y1, x2, y2 = (float(v) for v in l)
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 60:
+            continue
+        a = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 90.0
+        acc.append((a, L))
+    if len(acc) < 20:
+        return 0.0
+
+    def axis_mass(th):
+        s = 0.0
+        for a, L in acc:
+            d = (a + th) % 90.0
+            d = min(d, 90.0 - d)
+            if d < 1.5:
+                s += L
+        return s
+
+    base = axis_mass(0.0)
+    best, best_th = base, 0.0
+    n = int(2 * max_deg / step)
+    for k in range(n + 1):
+        th = -max_deg + k * step
+        m = axis_mass(th)
+        if m > best:
+            best, best_th = m, th
+    if base > 0 and best >= base * (1.0 + min_gain):
+        return best_th
+    return 0.0
+
+
+def _rot_pt(x, y, th, cx, cy, inverse=False):
+    # OpenCV getRotationMatrix2D(α) 在 y 向下坐标系里 = [[cosα,sinα],[-sinα,cosα]]，
+    # 与本函数的标准旋转矩阵符号相反：正向用 -th、逆变换用 +th 才互为逆。
+    a = math.radians(th if inverse else -th)
+    c, s = math.cos(a), math.sin(a)
+    dx, dy = x - cx, y - cy
+    return (cx + dx * c - dy * s, cy + dx * s + dy * c)
+
+
 def detect_morph_lines(ink, min_len=10):  # 6 实测降分(IoU 0.695->0.647)：文字碎笔被当短线
     """形态学提取水平/垂直笔画 —— 对 CAD 栅格图远比 Hough 稳（参考件 83~86% 轴对齐）。
 
@@ -829,10 +881,19 @@ def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
     return "\n".join(parts) + "\n"
 
 
-def run_one(png, out, thresh=160, ocr=True):
+def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
+    # allow_rotate 默认关：002 是唯一旋转图(~15°)，但 warp+逆旋后 002 反而 0.262->0.247
+    # （插值/对齐误差 > 收益），且逆变换算已验证正确 → 净负，保留代码但默认不启用。
     img, ink = load_ink(png, thresh)
     H, W = ink.shape
-    line_img, cols, nremoved, nglyph = split_components(ink)
+    cx0, cy0 = W / 2.0, H / 2.0
+    th = dominant_rotation(ink) if allow_rotate else 0.0
+    if abs(th) >= 2.0:
+        M = cv2.getRotationMatrix2D((cx0, cy0), th, 1.0)
+        work = cv2.warpAffine(ink, M, (W, H), flags=cv2.INTER_NEAREST, borderValue=0)
+    else:
+        th, work = 0.0, ink
+    line_img, cols, nremoved, nglyph = split_components(work)
     mseg, hmask, vmask = detect_morph_lines(line_img)
     hseg = detect_lines(line_img)
     # Hough 只保留斜线（>8°），轴对齐一律用形态学结果（无重边、无碎片）
@@ -902,6 +963,18 @@ def run_one(png, out, thresh=160, ocr=True):
     # nglass = label_glass(segs, line_cls)
     label_elevators(segs, line_cls, diag)
     label_beams(segs, line_cls, texts)
+    if abs(th) >= 2.0:
+        inv = []
+        for s in segs:
+            x1, y1 = _rot_pt(s[0], s[1], th, cx0, cy0, inverse=True)
+            x2, y2 = _rot_pt(s[2], s[3], th, cx0, cy0, inverse=True)
+            inv.append((x1, y1, x2, y2))
+        segs = inv
+        inc = []
+        for (ccx, ccy, r) in circles:
+            px, py = _rot_pt(ccx, ccy, th, cx0, cy0, inverse=True)
+            inc.append((px, py, r))
+        circles = inc
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(to_svg(W, H, segs, line_cls, circles, circle_cls, texts))
