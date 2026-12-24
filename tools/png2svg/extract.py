@@ -186,7 +186,8 @@ def detect_circles(ink):
     return out
 
 
-def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0):
+def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0, axis_gap_tol=8.0):
+    # axis_gap_tol 试过 60（跨点划线整轴合并）实测降分（共线墙段被误并成巨线，cat 0.039->0.026），回落 8。
     """按 (角度桶, 偏移桶) 分组，组内沿方向排序合并重叠/近接段。"""
     buckets = {}
     for s in segs:
@@ -208,6 +209,9 @@ def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0):
         # 用组内长度加权平均 rho，减少量化误差
         wsum = sum(math.hypot(s[2] - s[0], s[3] - s[1]) for s in ss) or 1.0
         rho = sum(r * math.hypot(s[2] - s[0], s[3] - s[1]) for s, r in entries) / wsum
+        # 轴对齐长线用大 gap（点划线 dash-dot 间隙可达数十 px），其余用小 gap
+        near_axis = min(a % 90, 90 - (a % 90)) < 1.0
+        gt = axis_gap_tol if near_axis else gap_tol
         # 投影到方向轴
         items = []
         for x1, y1, x2, y2 in ss:
@@ -218,7 +222,7 @@ def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0):
         items.sort()
         merged = [items[0]]
         for lo, hi in items[1:]:
-            if lo <= merged[-1][1] + gap_tol:
+            if lo <= merged[-1][1] + gt:
                 merged[-1][1] = max(merged[-1][1], hi)
             else:
                 merged.append([lo, hi])
