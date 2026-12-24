@@ -33,11 +33,12 @@ def load_ink(path, thresh=160):
     return img, ink
 
 
-def split_components(ink):
+def split_components(ink, text_density=0.10, kwin=41):
     """连通域分析：返回 (去字形后的线图像, 实心方块列表, 字形数)。
 
-    字形判据：小（<=30px）、面积适中、非实心方块 —— 从线检测输入里抹掉，
-    避免文字笔画被 Hough 当短线（v2 的 annotation 误报主因）。
+    字形判据：小（<=30px）、面积适中、非实心方块。**只抹掉落在"文字密集区"
+    里的字形**（41px 窗内字形占比 >= text_density），孤立的短划（尺寸箭头、
+    "+" 标记、引线端头）保留 —— 参考件 annotation 中位长仅 ~13px，全删会丢召回。
     实心方块判据：8~40px、长宽比 0.7~1.4、填充率 >=0.75 —— 结构图柱/基础。
     """
     m = (ink > 0).astype(np.uint8)
@@ -51,14 +52,21 @@ def split_components(ink):
         if 8 <= w <= 40 and 8 <= h <= 40 and 0.7 <= w / max(1, h) <= 1.4 and fill >= 0.75:
             cols.append((float(x), float(y), float(w), float(h)))
             continue
-        if w <= 30 and h <= 30 and 4 <= a <= 350:
+        # 细长直条（尺寸线/刻度/引线）不是字形 —— 参考件 annotation 中位长仅 ~13px，
+        # 之前把它们当字形删掉是 annotation 召回被腰斩的根因。
+        elong = (w >= 4 * max(1, h)) or (h >= 4 * max(1, w))
+        if w <= 30 and h <= 30 and 4 <= a <= 350 and not elong:
             glyph[lab == i] = 1
             nglyph += 1
-    line_img = np.where(glyph > 0, 0, ink)
-    return line_img, cols, nglyph
+    dens = cv2.boxFilter(glyph.astype(np.float32), -1, (kwin, kwin), normalize=True)
+    in_text = dens >= text_density
+    remove = (glyph > 0) & in_text
+    line_img = np.where(remove, 0, ink)
+    return line_img, cols, int(remove.sum()), int(glyph.sum())
 
 
-def detect_lines(ink, min_len=12, max_gap=3, thresh=28):
+def detect_lines(ink, min_len=12, max_gap=25, thresh=28):
+    """max_gap=25 用于跨点划线（轴线 dash-dot）的间隙，把整条轴连成一根。"""
     lines = cv2.HoughLinesP(ink, 1, math.pi / 360, threshold=thresh,
                             minLineLength=min_len, maxLineGap=max_gap)
     out = []
@@ -70,6 +78,37 @@ def detect_lines(ink, min_len=12, max_gap=3, thresh=28):
             continue
         out.append((float(x1), float(y1), float(x2), float(y2)))
     return out
+
+
+def detect_morph_lines(ink, min_len=10):
+    """形态学提取水平/垂直笔画 —— 对 CAD 栅格图远比 Hough 稳（参考件 83~86% 轴对齐）。
+
+    水平：1×min_len 结构元腐蚀 → 得水平线掩膜 → 连通域端点；垂直同理。
+    返回 [(x1,y1,x2,y2), ...] 与 (h_mask, v_mask) 供后续分类用。
+    """
+    m = (ink > 0).astype(np.uint8)
+    kH = cv2.getStructuringElement(cv2.MORPH_RECT, (max(2, min_len), 1))
+    kV = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(2, min_len)))
+    hmask = cv2.dilate(cv2.erode(m, kH), kH)
+    vmask = cv2.dilate(cv2.erode(m, kV), kV)
+    segs = []
+    for mask, horiz in ((hmask, True), (vmask, False)):
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+        for i in range(1, n):
+            x, y, w, h, a = stats[i]
+            if a < 4:
+                continue
+            if horiz:
+                if w < min_len:
+                    continue
+                yc = (y + h / 2.0)
+                segs.append((float(x), yc, float(x + w), yc))
+            else:
+                if h < min_len:
+                    continue
+                xc = (x + w / 2.0)
+                segs.append((xc, float(y), xc, float(y + h)))
+    return segs, hmask, vmask
 
 
 def detect_circles(ink):
@@ -179,7 +218,11 @@ def merge_segments(segs, ang_bin=1.5, off_bin=2.0, gap_tol=4.0):
 
 
 def classify(segs, circles, W, H):
-    """v2 保守三分类：grid / annotation / wall。宁缺勿滥。"""
+    """v5b 分类：grid / annotation(<60px) / wall。
+
+    实验记录：双线配对判墙 + 等距平行判楼梯（v6）实测**降分**（001 wall 0.445->0.380，
+    stairs 全 0），已回退。分类增益必须走"识别构件图案"而不是"线的几何关系"。
+    """
     diag = math.hypot(W, H)
     long_th = diag * 0.30
 
@@ -200,7 +243,6 @@ def classify(segs, circles, W, H):
         cv = float(np.std(gaps) / max(1e-9, np.mean(gaps)))
         if cv > 0.35:
             return set()
-        # 只把参与等间距序列的线算 grid：这里简化为全部该方向长线
         return set(vals)
 
     hs = periodic([round((s[1] + s[3]) / 2) for s in segs if is_h(s)])
@@ -240,8 +282,14 @@ def to_svg(W, H, lines, line_cls, circles, circle_cls):
 def run_one(png, out, thresh=160):
     img, ink = load_ink(png, thresh)
     H, W = ink.shape
-    line_img, cols, nglyph = split_components(ink)
-    segs = detect_lines(line_img)
+    line_img, cols, nremoved, nglyph = split_components(ink)
+    mseg, hmask, vmask = detect_morph_lines(line_img)
+    hseg = detect_lines(line_img)
+    # Hough 只保留斜线（>8°），轴对齐一律用形态学结果（无重边、无碎片）
+    def _ang(s):
+        return math.degrees(math.atan2(s[3] - s[1], s[2] - s[0])) % 180.0
+    diag = [s for s in hseg if min(_ang(s), abs(_ang(s) - 90), abs(_ang(s) - 180)) > 8]
+    segs = mseg + diag
     segs = merge_segments(segs)
     circles = detect_circles(line_img)
     line_cls, circle_cls = classify(segs, circles, W, H)
