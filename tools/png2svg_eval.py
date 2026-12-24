@@ -67,7 +67,10 @@ def _parse_transform(tf):
             )
         else:
             continue
-        m = t @ m
+        # SVG 语义：transform="A B C" => 矩阵 A·B·C，C 先作用到点。
+        # 按字符串顺序左乘累积 = m @ t（曾写成 t @ m 把链序整个反掉，
+        # 自对照因两边同错而不显形 —— 文本位置全错的元凶）。
+        m = m @ t
     return m
 
 

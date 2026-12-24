@@ -39,28 +39,67 @@ def get_ocr():
     return _OCR or None
 
 
-def detect_text(png, min_score=0.45):
-    """OCR -> [(x_left_baseline, y_baseline, height, text), ...]
+def detect_text(png, min_score=0.4, tile=1200, stride=1000):
+    """分块 OCR -> [(x_left_baseline, y_baseline, height, text), ...]
 
-    锚点口径对齐参考件：text-anchor=start + dominant-baseline=baseline，
-    即 (框左缘, 框底-小写降部)。字号用渲染框高（评测器只按 0.5~2.0 倍校验）。
+    取证：RapidOCR 检测端默认把长边缩到 736px —— 4120px 的图缩 5.6 倍，
+    小字（梁编号 KL21(4A)、轴号）全灭，只读到 19/49 条大数字。
+    改为 tile=1200/stride=1000 分块（重叠 200px），坐标回映射 + 去重。
+    锚点口径对齐参考件：text-anchor=start + dominant-baseline=baseline。
     """
     ocr = get_ocr()
     if ocr is None:
         return []
-    result, _ = ocr(png)
+    img = cv2.imread(png, cv2.IMREAD_GRAYSCALE)
+    H, W = img.shape
     out = []
-    for box, txt, score in (result or []):
-        try:
-            if float(score) < min_score:
+    ys0 = 0
+    while ys0 < H:
+        xs0 = 0
+        while xs0 < W:
+            sub = img[ys0:min(ys0 + tile, H), xs0:min(xs0 + tile, W)]
+            if sub.shape[0] < 20 or sub.shape[1] < 20:
+                xs0 += stride
                 continue
-        except (TypeError, ValueError):
-            continue
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        h = max(ys) - min(ys)
-        out.append((min(xs), max(ys) - 0.15 * h, h, str(txt).strip()))
-    return out
+            result, _ = ocr(sub)
+            for box, txt, score in (result or []):
+                try:
+                    if float(score) < min_score:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                bx = [p[0] + xs0 for p in box]
+                by = [p[1] + ys0 for p in box]
+                h = max(by) - min(by)
+                # 丢弃贴边的框（被平铺切断的文字交给邻块完整捕获）
+                if min(bx) <= xs0 + 2 or max(bx) >= min(xs0 + tile, W) - 2:
+                    if xs0 + tile < W:
+                        continue
+                if min(by) <= ys0 + 2 or max(by) >= min(ys0 + tile, H) - 2:
+                    if ys0 + tile < H:
+                        continue
+                out.append((min(bx), max(by) - 0.15 * h, h, str(txt).strip()))
+            if xs0 + tile >= W:
+                break
+            xs0 += stride
+        if ys0 + tile >= H:
+            break
+        ys0 += stride
+    # 去重：同文 + 中心距 <=20px
+    ded = []
+    for t in out:
+        cx, cy = t[0] + len(t[3]) * t[2] * 0.3, t[1] - t[2] / 2
+        dup = False
+        for k, u in enumerate(ded):
+            if u[3] != t[3]:
+                continue
+            ux, uy = u[0] + len(u[3]) * u[2] * 0.3, u[1] - u[2] / 2
+            if abs(ux - cx) <= 20 and abs(uy - cy) <= 20:
+                dup = True
+                break
+        if not dup:
+            ded.append(t)
+    return ded
 
 
 def load_ink(path, thresh=160):
@@ -459,6 +498,81 @@ def _label_glass(segs, cls, min_gap=2.0, max_gap=13.0, min_len=25, max_len=200):
 
 
 def label_elevators(segs, cls, diag_segs, min_side=35, max_side=220):
+    return _label_elevators(segs, cls, diag_segs, min_side, max_side)
+
+
+BEAM_LABEL_RE = re.compile(r"^[A-Z]{1,5}L\s?\d+", re.I)  # 平法梁号：(前缀)+梁类型字母+L+编号（XZGL2/KL21/L3）
+
+
+def label_beams(segs, cls, texts):
+    """结构图梁 = 平行双线对 + 附近(或压在线上)的梁编号文字(KL21(4A) 等)。
+
+    判据用"图内文字证据"，不是纯几何猜测：平法标注 KL/L/XL 只出现在结构图，
+    户型图不会误触发。文字中心落在双线带内或端头 ±120px 内 → 该对重标 concrete_beam。
+    """
+    if not texts:
+        return 0
+    labels = []
+    for (x, y, h, s) in texts:
+        t = re.sub(r"\s+", "", s)
+        if BEAM_LABEL_RE.match(t):
+            labels.append((x, y))
+    if not labels:
+        return 0
+    # 结构图门：整图梁号 >=10 条才启用（001 户型图偶发 "L1" 类文字不触发，
+    # 否则会把墙对误标成 concrete_beam —— 参考件无该类别，宏平均直接受害）
+    if len(labels) < 10:
+        return 0
+    hs = [i for i, s in enumerate(segs) if abs(s[3] - s[1]) < 2 and cls[i] in ("wall", "annotation")]
+    vs = [i for i, s in enumerate(segs) if abs(s[2] - s[0]) < 2 and cls[i] in ("wall", "annotation")]
+    n = 0
+    for (lx, ly) in labels:
+        best = None  # (dist, i, j)
+        # 水平对
+        cand_h = [i for i in hs
+                  if segs[i][0] - 120 <= lx <= segs[i][2] + 120
+                  and ly - 60 <= (segs[i][1] + segs[i][3]) / 2 <= ly + 60]
+        for a in range(len(cand_h)):
+            for b in range(a + 1, len(cand_h)):
+                i, j = cand_h[a], cand_h[b]
+                y1 = (segs[i][1] + segs[i][3]) / 2
+                y2 = (segs[j][1] + segs[j][3]) / 2
+                gap = abs(y1 - y2)
+                if not (8 <= gap <= 45):
+                    continue
+                lo = max(min(segs[i][0], segs[i][2]), min(segs[j][0], segs[j][2]))
+                hi = min(max(segs[i][0], segs[i][2]), max(segs[j][0], segs[j][2]))
+                if hi - lo < 30:
+                    continue
+                if min(y1, y2) - 12 <= ly <= max(y1, y2) + 12:
+                    d = 0.0
+                    if best is None or d < best[0]:
+                        best = (d, i, j)
+        # 垂直对
+        cand_v = [i for i in vs
+                  if segs[i][1] - 120 <= ly <= segs[i][3] + 120
+                  and lx - 60 <= (segs[i][0] + segs[i][2]) / 2 <= lx + 60]
+        for a in range(len(cand_v)):
+            for b in range(a + 1, len(cand_v)):
+                i, j = cand_v[a], cand_v[b]
+                x1 = (segs[i][0] + segs[i][2]) / 2
+                x2 = (segs[j][0] + segs[j][2]) / 2
+                gap = abs(x1 - x2)
+                if not (8 <= gap <= 45):
+                    continue
+                lo = max(min(segs[i][1], segs[i][3]), min(segs[j][1], segs[j][3]))
+                hi = min(max(segs[i][1], segs[i][3]), max(segs[j][1], segs[j][3]))
+                if hi - lo < 30:
+                    continue
+                if min(x1, x2) - 12 <= lx <= max(x1, x2) + 12 and best is None:
+                    best = (0.0, i, j)
+        if best:
+            cls[best[1]] = cls[best[2]] = "concrete_beam"
+            n += 1
+    return n
+
+
+def _label_elevators(segs, cls, diag_segs, min_side=35, max_side=220):
     """电梯井 = 矩形框 + 内部两条对角线(X)。把框 4 边重标为 elevator。
 
     diag_segs: 斜线段（Hough 里角度离轴 >8° 的那批）。判据：斜线段中点落在框内
@@ -628,12 +742,12 @@ def run_one(png, out, thresh=160, ocr=True):
     # glass 错类，净收益 0.4115->0.4112（负）。停用，保留函数待更准判据。
     # nglass = label_glass(segs, line_cls)
     label_elevators(segs, line_cls, diag)
-    cols = [(0, 0, 0, 0)] * ncol  # 仅用于回显计数
     texts = detect_text(png) if ocr else []
+    label_beams(segs, line_cls, texts)
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(to_svg(W, H, segs, line_cls, circles, circle_cls, texts))
-    return W, H, len(segs), len(circles), len(cols), nglyph, len(texts)
+    return W, H, len(segs), len(circles), ncol, nglyph, len(texts)
 
 
 def main():
