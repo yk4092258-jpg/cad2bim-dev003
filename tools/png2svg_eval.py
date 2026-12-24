@@ -212,11 +212,25 @@ def _elements(svg_path):
         if tag == "text":
             m = _parse_transform(el.get("transform"))
             x, y = _apply(m, _num(el.get("x")), _num(el.get("y")))
+            fs = _num(el.get("font-size"))
+            fs_r = fs * max(abs(m[0][0]), abs(m[1][0]))  # 渲染字高（矩阵线性部分近似）
+            txt = "".join(el.itertext()).strip()
+            anchor = el.get("text-anchor", "start")
+            # 视觉中心（官方口径按"文字中心"判位置）：008 取证参考件全用
+            # text-anchor=middle；start 时按 0.7 字宽（参考链自带 scale(0.7,1)）估半宽
+            n = len(re.sub(r"\s+", "", txt))
+            if anchor == "middle":
+                cx = x
+            elif anchor == "end":
+                cx = x - 0.35 * n * fs_r
+            else:
+                cx = x + 0.35 * n * fs_r
+            cy = y - 0.35 * fs_r
             elems.append(
                 {
                     "kind": "text",
                     "cls": cls,
-                    "geom": ("text", x, y, "".join(el.itertext()).strip(), _num(el.get("font-size"))),
+                    "geom": ("text", cx, cy, txt, fs_r),
                     "raw": el.attrib,
                 }
             )

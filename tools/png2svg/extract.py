@@ -78,7 +78,9 @@ def detect_text(png, min_score=0.4, tile=1200, stride=1000):
                 if min(by) <= ys0 + 2 or max(by) >= min(ys0 + tile, H) - 2:
                     if ys0 + tile < H:
                         continue
-                out.append((min(bx), max(by) - 0.15 * h, h, str(txt).strip()))
+                # x = 框水平中心（输出 text-anchor=middle，对齐参考件主流锚点），
+                # y = 基线（框底-降部）
+                out.append(((min(bx) + max(bx)) / 2.0, max(by) - 0.15 * h, h, str(txt).strip()))
             if xs0 + tile >= W:
                 break
             xs0 += stride
@@ -812,7 +814,7 @@ def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
     for (x, y, fs, s) in texts:
         esc = (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
         parts.append('<text x="%.2f" y="%.2f" font-size="%.2f" font-family="FangSong" '
-                     'fill="rgb(0,0,0)" stroke="None" text-anchor="start" '
+                     'fill="rgb(0,0,0)" stroke="None" text-anchor="middle" '
                      'dominant-baseline="baseline">%s</text>' % (x, y, max(6.0, fs), esc))
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
