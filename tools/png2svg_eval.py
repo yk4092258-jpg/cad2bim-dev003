@@ -87,6 +87,7 @@ def _path_points(d, m, step=1.5):
     start = (0.0, 0.0)
     cmd = None
     i = 0
+    _flag_lf = [0, 1]  # 当前 A 命令的 (large-arc, sweep)
 
     def seg(x1, y1, x2, y2):
         n = max(2, int(math.hypot(x2 - x1, y2 - y1) / step) + 1)
@@ -113,13 +114,35 @@ def _path_points(d, m, step=1.5):
             pts.append(_apply(m, px, py))
 
     def arc(rx, ry, x2, y2):
-        """用两条直线近似圆弧（足以用于 4px 容差下的 IoU 近似）。"""
-        cx = (cur[0] + x2) / 2.0
-        cy = (cur[1] + y2) / 2.0
-        n = max(2, int(math.hypot(x2 - cur[0], y2 - cur[1]) / (step * 2)) + 1)
-        for k in range(n):
-            f = k / (n - 1)
-            pts.append(_apply(m, cx + (x2 - cx) * f, cy + (y2 - cy) * f))
+        """真弧采样（endpoint→center 参数化，圆情形 rx=ry，官方规则保证）。
+
+        旧版是纯弦插值：90° 弧的中点偏离真弧 0.29r（r=50 即 15px），
+        门弧这类元素在 4px 容差口径下会被系统性误判。
+        """
+        r = max(rx, ry)
+        x1, y1 = cur
+        ex, ey = (x2 - x1) / 2.0, (y2 - y1) / 2.0
+        e_len = math.hypot(ex, ey)
+        if e_len < 1e-9:
+            return
+        if r < e_len:  # 半径小于弦半长：SVG 规范是放大到 e_len（近似直线）
+            r = e_len
+        h = math.sqrt(max(0.0, r * r - e_len * e_len))
+        nx, ny = -ey / e_len, ex / e_len
+        fA = _flag_lf[0]
+        fS = _flag_lf[1]
+        side = 1.0 if (fA != fS) else -1.0
+        cxm, cym = (x1 + x2) / 2.0 + side * h * nx, (y1 + y2) / 2.0 + side * h * ny
+        t1 = math.atan2(y1 - cym, x1 - cxm)
+        t2 = math.atan2(y2 - cym, x2 - cxm)
+        if fS:  # 正角方向（y 向下系里顺时针）
+            dt = (t2 - t1) % (2 * math.pi)
+        else:
+            dt = -((t1 - t2) % (2 * math.pi))
+        n = max(2, int(abs(dt) * r / step) + 1)
+        for k in range(n + 1):
+            t = t1 + dt * k / n
+            pts.append(_apply(m, cxm + r * math.cos(t), cym + r * math.sin(t)))
 
     while i < len(toks):
         t = toks[i]
@@ -188,6 +211,8 @@ def _path_points(d, m, step=1.5):
             if rel:
                 x2 += cur[0]
                 y2 += cur[1]
+            _flag_lf[0] = int(laf)
+            _flag_lf[1] = int(sf)
             arc(rx, ry, x2, y2)
             cur = (x2, y2)
     return pts

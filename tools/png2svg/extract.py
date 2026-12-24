@@ -39,7 +39,7 @@ def get_ocr():
     return _OCR or None
 
 
-def detect_text(png, min_score=0.4, tile=1200, stride=1000):
+def detect_text(png, min_score=0.4, tile=1200, stride=1000):  # 0.25 A/B: 010 计数不变(105)，瓶颈在 det 模型，回退
     """分块 OCR -> [(x_left_baseline, y_baseline, height, text), ...]
 
     取证：RapidOCR 检测端默认把长边缩到 736px —— 4120px 的图缩 5.6 倍，
