@@ -6,13 +6,16 @@
 3) 每个 ifc 能否被 ifcopenshell 解析、是否含有效 3D Body
 """
 
+import sys
 import zipfile
 from pathlib import Path
 
 import ifcopenshell
 
-src = Path("artifacts/prelim")
-out = Path("artifacts/submission_check.zip")
+src = Path(sys.argv[1] if len(sys.argv) > 1 else "artifacts/prelim")
+out = Path(sys.argv[2] if len(sys.argv) > 2 else "artifacts/submission_check.zip")
+if not src.is_dir():
+    raise SystemExit(f"目录不存在: {src}（用法: python _check_pkg.py [批次目录] [输出zip]）")
 
 entries = []
 for c in sorted(p.name for p in src.iterdir() if p.is_dir() and p.name.isdigit()):
