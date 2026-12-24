@@ -68,7 +68,10 @@ def element_points(el, scale, settings):
         return None
     if not vs:
         return None
-    a = np.asarray(vs, dtype=float).reshape(-1, 3) * scale
+    # 实测（12-25 03:20 _unit_check.py）：ifcopenshell 0.9 create_shape 恒输出 SI 米
+    # （MILLI 声明的 12m 建筑顶点值=0.44），故统一 ×1000 到毫米；
+    # scale 参数保留为"若某版本输出文件单位"的兜底，默认按米处理。
+    a = np.asarray(vs, dtype=float).reshape(-1, 3) * 1000.0
     if len(a) > MAXPTS:
         idx = np.linspace(0, len(a) - 1, MAXPTS).astype(int)
         a = a[idx]
