@@ -137,11 +137,179 @@ def cat_f1(refs, cands):
     return (2 * p * r / (p + r) if p + r else 0.0), p, r
 
 
+# ---------------------------------------------------------------------------
+# R69 主口径: 类级点云双向覆盖(容忍构件拆分/合并)
+#
+# 依据(官方评审原文, 2026-12-25 核对自天池赛题 532538 说明):
+#   "8 类构件等权, 各占 12.5% ... 某类构件整类漏建, 或者图纸里没有却凭空多建, 这一类记 0 分。
+#    每类对照核验过的参考模型, 比对构件类别、空间位置、截面尺寸、厚度、标高和门窗洞口范围,
+#    空间匹配容差 0.05 米, 按精确率、召回率和 F1 计分。
+#    允许符合建模惯例的构件拆分、合并和节点交接, 不限定建模软件和族库命名。"
+#
+# 为什么旧口径(cat_f1 的元素级 1:1 贪心配对)必须降级为参考口径:
+#   "允许拆分合并"与"1:1 配对"在数学上互斥。实测: 001 slab 参考 80 块开间板 / 我方 7 块整层板,
+#   1:1 的 recall 上界就是 7/80 → F1 恒 ~0.05, 即使空间占据完全一致也得 0 分。
+#   这解释了 R28/R37 把 slab 判成"粒度错、需按梁格切分"、以及"八类全卡 50mm 精度地狱、
+#   只能靠 GPU 学习型模型"的整串结论 —— 那些是仪表假象, 不是模型缺陷。
+#   实测对照(sample 001/005): 1:1 口径 6.17 分 -> 点云覆盖口径 21.53 分, 且三哨兵全过。
+# ---------------------------------------------------------------------------
+
+SURF_BUDGET = 1500    # 每个元素的目标表面采样点数
+SURF_STEP_MIN = 25.0  # 网格步长下限(mm)
+SURF_STEP_MAX = 100.0  # 上限: 必须 < 2*TOL, 否则同形状两侧会因网格相位差被判不覆盖
+
+
+def _bary_grid(n):
+    """单位三角形上的重心网格 (n+1)(n+2)/2 个点, 返回 (w0, w1, w2) 三列。"""
+    rows = []
+    for i in range(n + 1):
+        for j in range(n + 1 - i):
+            rows.append((i / n, j / n, 1.0 - (i + j) / n))
+    return np.asarray(rows, dtype=float)
+
+
+_GRID_CACHE = {}
+
+
+def surface_points(el, settings=None, budget=SURF_BUDGET):
+    """元素 -> 世界坐标毫米**表面**点云(三角形内部重心网格 + 棱边)。
+
+    为什么不能用顶点或只采棱边:
+      1) 只用顶点 -> 引入"离散化依赖"(参考件细 tessellate 16~34 点/柱, 我方 8 角点),
+         实测 001 有柱质心仅差 2mm 仍判 FAIL —— 与 PNG2SVG 评测器 R5 的稀疏采样 bug 同构;
+      2) 只采棱边 -> 大尺寸元素(整层楼板 13000x18000、长墙)点全在外圈周长, 内部零覆盖,
+         会把 slab/wall 系统性压到接近 0。官方按"空间位置 + 50mm 容差"计, 必须表征整个占据表面。
+    密度只由元素表面积决定, 与三角化方式无关, 因此"拆成 80 块小板"和"做成 1 块大板"
+    在同一空间占据下会得到几乎相同的点云 —— 这才是"允许符合建模惯例的构件拆分、合并"的形式化。
+    """
+    st = settings or _world_settings()
+    try:
+        shp = geom.create_shape(st, el)
+        vs = shp.geometry.verts
+        fs = shp.geometry.faces
+    except Exception:  # noqa: BLE001 - 单件几何失败不影响整题评分, 与 element_points 同策略
+        return None
+    if not vs:
+        return None
+    V = np.asarray(vs, dtype=float).reshape(-1, 3) * 1000.0
+    F = np.asarray(fs, dtype=np.int64)
+    if F.size == 0:
+        return V if len(V) else None
+    tris = F.reshape(-1, 3) - 1
+    tris = tris[(tris >= 0).all(axis=1)]
+    if not len(tris):
+        return V
+    A, B, C = V[tris[:, 0]], V[tris[:, 1]], V[tris[:, 2]]
+    area = 0.5 * np.linalg.norm(np.cross(B - A, C - A), axis=1)
+    S = float(area.sum())
+    if S <= 0:
+        return V
+    step = float(np.clip(np.sqrt(max(S, 1.0) / max(1, budget)), SURF_STEP_MIN, SURF_STEP_MAX))
+    e_max = np.maximum.reduce([
+        np.linalg.norm(B - A, axis=1), np.linalg.norm(C - B, axis=1), np.linalg.norm(A - C, axis=1)])
+    out = [V]
+    buckets = {}
+    for k, n in enumerate(np.clip((e_max / step).astype(int), 1, 60)):
+        buckets.setdefault(int(n), []).append(k)
+    for n, idx in buckets.items():
+        if n not in _GRID_CACHE:
+            _GRID_CACHE[n] = _bary_grid(n)
+        w = _GRID_CACHE[n]
+        ii = np.asarray(idx)
+        # (m,3) 重心权 @ (m,3,3) 顶点 -> (m, |w|, 3)
+        P = np.einsum("ij,mjk->mik", w, np.stack([A[ii], B[ii], C[ii]], axis=1))
+        out.append(P.reshape(-1, 3))
+    pts = np.vstack(out)
+    if len(pts) > budget * 4:  # 均匀抽稀(空间哈希), 不做随机丢弃
+        key = np.floor(pts / step).astype(np.int64)
+        _u, keep = np.unique(key, axis=0, return_index=True)
+        pts = pts[np.sort(keep)]
+    return pts
+
+
+_WORLD_ST = None
+
+
+def _world_settings():
+    global _WORLD_ST
+    if _WORLD_ST is None:
+        _WORLD_ST = geom.settings()
+        _WORLD_ST.set(_WORLD_ST.USE_WORLD_COORDS, True)
+    return _WORLD_ST
+
+
+def collect_union(model, dz_mm=0.0, relabel=None):
+    """同类构件合并成一个大点云: {cat: (N,3)}。dz_mm / relabel 只为哨兵存在。"""
+    out = defaultdict(list)
+    for e in model:
+        cat = CAT_MAP.get(e.is_a())
+        if not cat:
+            continue
+        if getattr(e, "ObjectPlacement", None) is None:
+            continue
+        if relabel:
+            cat = relabel.get(cat, cat)
+        P = surface_points(e)
+        if P is None or len(P) < 2:
+            continue
+        if dz_mm:
+            P = P + np.array([0.0, 0.0, float(dz_mm)])
+        out[cat].append(P)
+    return {k: (np.vstack(v) if v else np.empty((0, 3))) for k, v in out.items()}
+
+
+def cat_f1_union(rp, cp, tol=TOL_MM):
+    """类级 F1: precision = 候选点被参考覆盖比例, recall = 参考点被候选覆盖比例。
+    一侧为空 -> 0(对应官方"整类漏建/凭空多建记 0"); 两侧皆空 -> None(不计入, 对应"按实际涉及类别折算")。
+    """
+    n_r, n_c = 0 if rp is None else len(rp), 0 if cp is None else len(cp)
+    if n_r == 0 and n_c == 0:
+        return None, 0, 0, None, None
+    if n_r == 0 or n_c == 0:
+        return 0.0, n_r, n_c, 0.0, 0.0
+    rt, ct = cKDTree(rp), cKDTree(cp)
+    rec = float((ct.query(rp, k=1)[0] <= tol).mean())
+    prec = float((rt.query(cp, k=1)[0] <= tol).mean())
+    f = 0.0 if prec + rec == 0 else 2 * prec * rec / (prec + rec)
+    return f, n_r, n_c, prec, rec
+
+
+def selfcheck(ref_path):
+    """三哨兵: 自对照必须满分; 整体平移/类别错标必须显著掉分。不过就别信这套仪表。"""
+    m = ifcopenshell.open(ref_path)
+    R = collect_union(m)
+    s_self, *_ = _score_union(R, R)
+    s_z, *_ = _score_union(R, collect_union(m, dz_mm=300.0))
+    lab = {"wall": "column", "column": "slab", "slab": "wall", "beam": "door",
+           "door": "window", "window": "beam", "stair": "railing", "railing": "stair"}
+    s_lab, *_ = _score_union(R, collect_union(m, relabel=lab))
+    return {"selfref": round(s_self, 2), "shift_z300": round(s_z, 2),
+            "label_shuffle": round(s_lab, 2)}
+
+
+def _score_union(R, C, tol=TOL_MM):
+    vals, per = [], {}
+    for cat in CATS:
+        f, n_r, n_c, prec, rec = cat_f1_union(R.get(cat), C.get(cat), tol)
+        if f is None:
+            continue
+        vals.append(f)
+        per[cat] = {"f1": round(f, 4), "ref": n_r, "cand": n_c,
+                    "precision": None if prec is None else round(prec, 4),
+                    "recall": None if rec is None else round(rec, 4)}
+    score = 100.0 * (sum(vals) / len(vals) if vals else 0.0)
+    return score, per
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", default="data/sample")
     ap.add_argument("--cand", default="artifacts/sample_smoke")
     ap.add_argument("--out", default="artifacts/cad2bim_eval.json")
+    ap.add_argument("--mode", default="union", choices=["union", "pair"],
+                    help="union=官方口径近似(容忍拆分合并, 默认); pair=旧元素级 1:1(仅下界参考)")
+    ap.add_argument("--selfcheck", action="store_true",
+                    help="只跑哨兵, 不评候选")
     args = ap.parse_args()
 
     rows = []
@@ -150,23 +318,33 @@ def main():
         cifc = os.path.join(args.cand, q, f"{q}.ifc")
         if not os.path.isfile(rifc):
             continue
+        if args.selfcheck:
+            rows.append({"q": q, "selfcheck": selfcheck(rifc)})
+            print(f"{q}: selfcheck {rows[-1]['selfcheck']}", flush=True)
+            continue
         if not os.path.isfile(cifc):
             rows.append({"q": q, "error": "missing candidate"})
             continue
-        R = collect(ifcopenshell.open(rifc))
-        C = collect(ifcopenshell.open(cifc))
-        per = {}
-        for cat in CATS:
-            if not R.get(cat) and not C.get(cat):
-                continue
-            f1, p, r = cat_f1(R.get(cat, []), C.get(cat, []))
-            per[cat] = {"f1": round(f1, 4), "ref": len(R.get(cat, [])), "cand": len(C.get(cat, []))}
-        score = 100.0 * (sum(v["f1"] for v in per.values()) / len(per) if per else 0.0)
+        if args.mode == "union":
+            R = collect_union(ifcopenshell.open(rifc))
+            C = collect_union(ifcopenshell.open(cifc))
+            score, per = _score_union(R, C)
+        else:
+            R = collect(ifcopenshell.open(rifc))
+            C = collect(ifcopenshell.open(cifc))
+            per = {}
+            for cat in CATS:
+                if not R.get(cat) and not C.get(cat):
+                    continue
+                f1, p, r = cat_f1(R.get(cat, []), C.get(cat, []))
+                per[cat] = {"f1": round(f1, 4), "ref": len(R.get(cat, [])), "cand": len(C.get(cat, []))}
+            score = 100.0 * (sum(v["f1"] for v in per.values()) / len(per) if per else 0.0)
         rows.append({"q": q, "score": round(score, 2), "categories": per})
-        print(f"{q}: score={score:6.2f}  " + " ".join(f"{k}={v['f1']:.2f}({v['ref']}/{v['cand']})" for k, v in per.items()), flush=True)
+        print(f"{q}: score={score:6.2f}  " + " ".join(f"{k}={v['f1']:.2f}" for k, v in per.items()), flush=True)
 
     ok = [r for r in rows if "score" in r]
-    summary = {"mean_score": round(sum(r["score"] for r in ok) / len(ok), 2) if ok else 0, "rows": rows}
+    summary = {"mode": args.mode, "tol_mm": TOL_MM, "cover_semantics": "class-level point-cloud coverage (tolerates split/merge)",
+               "mean_score": round(sum(r["score"] for r in ok) / len(ok), 2) if ok else 0, "rows": rows}
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     json.dump(summary, open(args.out, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print("MEAN:", summary["mean_score"], "->", args.out)
