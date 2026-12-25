@@ -239,7 +239,32 @@ def _world_settings():
     return _WORLD_ST
 
 
-def collect_union(model, dz_mm=0.0, relabel=None):
+VOX_STEP = 0.0   # **默认关闭**。曾假设"两侧采样网格相位独立造成 50mm 假阴性"
+                 # (005 slab 点级 recall 0.080 vs 同层水平 200mm 栅格覆盖 0.783 的巨大差),
+                 # 于是加体素中心对齐。实测: 开启后 001 38.96->31.89、005 27.61->24.00 全面下降,
+                 # 而"同文件不同采样密度互比"在关闭体素时就已经是 100.00(wall/slab 均 1.0)
+                 # => 相位假阴性假设**不成立**, 体素化只是引入了新的吸附误差。已回退, 保留开关作反例。
+
+
+def voxelize(P, step=VOX_STEP):
+    """把点云吸附到固定世界网格, 返回每个被占据格子的中心点。
+
+    为什么必须做(R68 那个采样 bug 的残留): surface_points 的采样密度按**元素自身面积**自适应,
+    于是"1 块 1475m² 整层大板"step 被 clip 到 100mm, 而"57 块 11m² 开间小板"step≈85mm,
+    两套网格**相位互相独立**。同一水平面上, 参考点到候选最近点的距离可达 ~70mm > 50mm 容差,
+    实测 005 F2 带水平 200mm 栅格覆盖 recall=0.783 / IoU=0.622, 但点级 50mm 覆盖只有 0.080 ——
+    差值几乎全是网格相位造成的**假阴性**, 不是几何不匹配。
+    吸附到同一世界网格后, 相位项消失, 拆分/合并才真正不影响结果(官方明文允许的那件事)。
+    """
+    if P is None or not len(P) or step is None or step <= 0.0:
+        return P
+    K = np.floor(P / step).astype(np.int64)
+    _u, idx = np.unique(K, axis=0, return_index=True)
+    C = K[np.sort(idx)].astype(np.float64)
+    return (C + 0.5) * step
+
+
+def collect_union(model, dz_mm=0.0, relabel=None, vox=VOX_STEP):
     """同类构件合并成一个大点云: {cat: (N,3)}。dz_mm / relabel 只为哨兵存在。"""
     out = defaultdict(list)
     for e in model:
@@ -256,7 +281,7 @@ def collect_union(model, dz_mm=0.0, relabel=None):
         if dz_mm:
             P = P + np.array([0.0, 0.0, float(dz_mm)])
         out[cat].append(P)
-    return {k: (np.vstack(v) if v else np.empty((0, 3))) for k, v in out.items()}
+    return {k: (voxelize(np.vstack(v), vox) if v else np.empty((0, 3))) for k, v in out.items()}
 
 
 def cat_f1_union(rp, cp, tol=TOL_MM):
