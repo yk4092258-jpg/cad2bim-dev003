@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections import defaultdict
 
 import ifcopenshell
@@ -287,10 +288,27 @@ def selfcheck(ref_path):
             "label_shuffle": round(s_lab, 2)}
 
 
-def _score_union(R, C, tol=TOL_MM):
+SCORE_CAP = 0   # 默认关闭。实测: 两侧各抽 12 万点会让自对照从 100.0 掉到 87.54、
+                # 001 从 38.96 掉到 34.88, cap=4 万更崩到 27.75 —— 因为"点被 50mm 内
+                # 覆盖"的概率随点云变稀单调下降, 抽样不是无偏近似, 而是系统性低估。
+                # 宁可慢, 不用会把哨兵打穿的加速。留这个开关只为让后人能一键复现该结论。
+
+
+def _decimate(P, cap=SCORE_CAP, salt=0):
+    """确定性均匀抽样。**已判定不可用于评分**(见 SCORE_CAP 注释), 仅保留作反例。"""
+    if cap <= 0 or len(P) <= cap:
+        return P
+    rng = np.random.default_rng(salt)
+    idx = rng.choice(len(P), size=cap, replace=False)
+    idx.sort()
+    return P[idx]
+
+
+def _score_union(R, C, tol=TOL_MM, cap=SCORE_CAP):
     vals, per = [], {}
     for cat in CATS:
-        f, n_r, n_c, prec, rec = cat_f1_union(R.get(cat), C.get(cat), tol)
+        rp, cp = _decimate(R.get(cat), cap, 1), _decimate(C.get(cat), cap, 2)
+        f, n_r, n_c, prec, rec = cat_f1_union(rp, cp, tol)
         if f is None:
             continue
         vals.append(f)
@@ -310,12 +328,18 @@ def main():
                     help="union=官方口径近似(容忍拆分合并, 默认); pair=旧元素级 1:1(仅下界参考)")
     ap.add_argument("--selfcheck", action="store_true",
                     help="只跑哨兵, 不评候选")
+    ap.add_argument("--cases", default="",
+                    help="逗号分隔题号; 空=全部。004 这类万级构件题单题要十几分钟, "
+                         "日常 A/B 建议先跑 001,002,003,005 判净正净负, 确认后再补 004")
     args = ap.parse_args()
 
     rows = []
+    wanted = {x.strip() for x in args.cases.split(",") if x.strip()}
     for q in sorted(os.listdir(args.ref)):
         rifc = os.path.join(args.ref, q, "reference.ifc")
         cifc = os.path.join(args.cand, q, f"{q}.ifc")
+        if wanted and q not in wanted:
+            continue
         if not os.path.isfile(rifc):
             continue
         if args.selfcheck:
@@ -325,6 +349,7 @@ def main():
         if not os.path.isfile(cifc):
             rows.append({"q": q, "error": "missing candidate"})
             continue
+        _t0 = time.time()
         if args.mode == "union":
             R = collect_union(ifcopenshell.open(rifc))
             C = collect_union(ifcopenshell.open(cifc))
@@ -340,7 +365,8 @@ def main():
                 per[cat] = {"f1": round(f1, 4), "ref": len(R.get(cat, [])), "cand": len(C.get(cat, []))}
             score = 100.0 * (sum(v["f1"] for v in per.values()) / len(per) if per else 0.0)
         rows.append({"q": q, "score": round(score, 2), "categories": per})
-        print(f"{q}: score={score:6.2f}  " + " ".join(f"{k}={v['f1']:.2f}" for k, v in per.items()), flush=True)
+        print(f"{q}: score={score:6.2f} ({time.time() - _t0:.0f}s)  "
+              + " ".join(f"{k}={v['f1']:.2f}" for k, v in per.items()), flush=True)
 
     ok = [r for r in rows if "score" in r]
     summary = {"mode": args.mode, "tol_mm": TOL_MM, "cover_semantics": "class-level point-cloud coverage (tolerates split/merge)",
