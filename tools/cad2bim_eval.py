@@ -29,6 +29,11 @@ CAT_MAP = {
     "IfcWall": "wall", "IfcWallStandardCase": "wall", "IfcCovering": "wall",
     "IfcColumn": "column", "IfcColumnStandardCase": "column",
     "IfcBeam": "beam", "IfcBeamStandardCase": "beam",
+    # R109: 官方八类原文是"梁，**板、基础和屋面**，柱，墙，门，**窗和幕墙**，楼梯，栏杆"。
+    # 原映射漏了两项, 导致双方同类构件都被静默丢弃:
+    #   IfcRoof         -> slab   (我方 001 建了 6 件 IfcRoof, 参考 1 件, 此前全不计)
+    #   IfcCurtainWall  -> window (004 参考 24 件 / 候选 44 件, 此前全不计)
+    "IfcRoof": "slab", "IfcCurtainWall": "window",
     "IfcSlab": "slab", "IfcPlate": "slab", "IfcFoundation": "slab",
     "IfcDoor": "door", "IfcWindow": "window",
     "IfcStair": "stair", "IfcStairFlight": "stair",
