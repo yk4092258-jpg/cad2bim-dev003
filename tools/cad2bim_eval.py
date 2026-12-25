@@ -283,6 +283,13 @@ def aggregate_groups(model):
     不做还原的话, CAT_MAP 会把 479 块幕墙面板当成 479 块"楼板"计进 slab、把幕墙里 20 扇门重复
     计进 door, 并把一个楼梯拆成 1+52 件 -> 参考侧件数与点云双双被污染。
     返回 (parent_of, children): parent_of[child_id]=parent_id, children[parent_id]=[子件...]。
+
+    R122 精确化(重要): **只并入"自身不属于八类"的子件**(如 IfcMember、IfcBuildingElementPart)。
+    原因: 题规 L19 举的例子正是 `IfcMember`/`IfcPlate`/`IfcBuildingElementPart` 这类**没有独立类别**的
+    杆件面板, 要求它们挂到父级下计分; 但"挂在父级下"不等于"子件类别被父件吞掉"——
+    实测 001 有 3 件 `IfcRailing` 挂在 `IfcStair` 下, 若把它们并入 stair, railing 类直接
+    从 0.17 掉到 **0.00**(候选 23 件栏杆全变成"凭空多建"), 这显然不是官方"八类各自计分"的本意。
+    同理 `IfcDoor` 挂在 `IfcCurtainWall` 下仍应是门、`IfcSlab` 挂在 `IfcStair` 下仍是休息平台。
     """
     parent_of = {}
     children = {}
@@ -299,6 +306,8 @@ def aggregate_groups(model):
                 cid = c.id()
             except Exception:  # noqa: BLE001
                 continue
+            if CAT_MAP.get(c.is_a()) is not None:
+                continue      # 子件本身就有独立类别 -> 保持单独计分, 不并入父件
             parent_of[cid] = pid
             children.setdefault(pid, []).append(c)
     return parent_of, children
