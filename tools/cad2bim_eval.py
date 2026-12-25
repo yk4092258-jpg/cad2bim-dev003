@@ -81,6 +81,10 @@ def element_points(el, scale, settings):
 def collect(model):
     scale = length_scale_mm(model)
     settings = geom.settings()
+    # R31 修复：create_shape 默认 USE_WORLD_COORDS=False 只返回元素局部坐标
+    # （参考件墙顶点 0..4.5m 没叠加 (3179,11980,-800) 的放置），两侧坐标系错位
+    # → 先前 4.04 分与"自对照 100"都是假象。必须开世界坐标再比。
+    settings.set(settings.USE_WORLD_COORDS, True)
     out = defaultdict(list)
     for e in model:
         t = e.is_a()

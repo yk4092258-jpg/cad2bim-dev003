@@ -71,6 +71,8 @@ def _storey_name_from_id(storey_id: str) -> str:
         return "机房层"
     if storey_id == "RF":
         return "屋顶层"
+    if storey_id.startswith("RF") and storey_id != "RF":
+        return "顶层"
     return storey_id
 
 
@@ -83,6 +85,8 @@ def _storey_sort_key(storey_id: str) -> int:
         return 90
     if storey_id == "RF":
         return 99
+    if storey_id.startswith("RF"):
+        return 100
     return 50
 
 
@@ -881,13 +885,11 @@ def extract_storey_elevations(
     2. 建筑图立/剖面 1:1 比例自验标高列（含 ATTRIB 与轻量标高块）；
     3. 结构图回退（1:1 标高列 → 楼层标高表）。
     """
-    # 展开所有非屋顶实体层 ID（按楼层顺序去重）
+    # 展开所有实体层 ID（含屋顶/顶层视图，如 RF、RF2，都需要标高表）
     physical_storeys: list[str] = []
     for v in views:
-        if v.get("is_roof"):
-            continue
         for sid in v.get("storey_ids", [v["view_id"]]):
-            if sid != "RF" and sid not in physical_storeys:
+            if sid not in physical_storeys:
                 physical_storeys.append(sid)
     physical_storeys.sort(key=_storey_sort_key)
 
@@ -903,12 +905,12 @@ def extract_storey_elevations(
             for e in sorted(spec_elevs, key=lambda e: e["elevation_mm"])
         ]
 
-    # 拆分地下层与地上层（地上层顶部需要多 1 个顶板/屋顶封盖标高）
+    # 拆分地下层与地上/屋顶层（地上层及顶层封盖均需要标高；RF/RF2 已由 views 直接供给）
     basement_storeys = [s for s in physical_storeys if s.startswith("B")]
     above_storeys = [s for s in physical_storeys if not s.startswith("B")]
     if not above_storeys:
         above_storeys = ["F1"]
-    target_above = above_storeys + ["RF"]
+    target_above = above_storeys
     min_uniq_pos = min(3, max(1, len(above_storeys)))
 
     def _finish(res: list[dict], note: str | None) -> list[dict]:

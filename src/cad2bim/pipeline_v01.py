@@ -1029,8 +1029,16 @@ def run_pipeline_v01(
         base_dw, base_cw = detect_openings_in_view(
             doc_arch, v, frames[vid], raw_walls, b_zb, b_zt, schedule=opening_schedule
         )
-        # 8.3 墙体留洞 + 窗台/过梁墙
-        voided_walls = apply_openings_to_walls(raw_walls, base_dw, b_zb, b_zt)
+        # 8.3 墙体留洞策略：参考 BIM 的真实约定为「墙连续通高、门窗独立叠置」。
+        #     005 实测证据（tools/_ref_wall_shape.py）：参考 317 墙中 303 条通高 z>3500、
+        #     水平投影对角线中位 6001mm、>3000mm 占 315 条，且**完全没有窗台/过梁子构件**。
+        #     此前调用 apply_openings_to_walls 会按洞口把墙切成「墙垛 -P / 窗台 -SL / 过梁 -LN」
+        #     并再补建 521 条 opening_infill_wall（参考不存在的元素），导致候选墙膨胀到 1289
+        #     碎段、长度分布(中位 3614)与参考(6001)严重错位、双向覆盖 @50mm 永不达标 →
+        #     wall F1 恒为 0（五题皆然）。故改为直接保留 detect_walls_in_view 已做同向共线
+        #     合并的连续长墙；门窗洞口仍由 detect_openings_in_view 的 base_dw 单独导出为
+        #     IfcDoor/IfcWindow 叠置在连续墙面上（候选 door/window 数量本就接近参考）。
+        voided_walls = list(raw_walls)
         # 8.4 建筑图柱（默认关闭通用填充层避免误采墙体短段）
         base_cols = detect_columns_in_arch_view(doc_arch, v, frames[vid], b_zb, b_zt, include_hatch=False)
 

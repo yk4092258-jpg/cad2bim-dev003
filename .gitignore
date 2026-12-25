@@ -31,3 +31,6 @@ Desktop.ini
 .idea/
 
 research/
+
+# 本地临时诊断探针脚本（不随仓库分发）
+tools/_*.py

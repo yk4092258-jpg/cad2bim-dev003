@@ -267,4 +267,193 @@ def detect_walls_in_view(
             "warnings": ["v0.1 未扣除门窗洞口、未屏蔽柱嵌入段，待阶段六优化"],
         })
 
+    # 同向共线连通段合并：把同一堵长墙在 CAD 中被切成的多段短墙拼回一段，
+    # 避免候选墙过多、短段无法与参考长墙一一对应（F1 长期为 0）。
+    # 参考 BIM 约定 = 一面墙连续跨过门窗洞口为一整条（005 实测参考 317 墙、
+    # diag 中位 6001mm）。故 gap 放宽到门/窗洞级别（2500mm）、法向容差放宽到
+    # 墙厚级别（120mm，同墙双线中心线法向差≈0，相邻平行墙间距通常>1m 不会误合）。
+    accepted = merge_collinear_walls(
+        accepted,
+        angle_tol_deg=2.0,
+        normal_tol_mm=120.0,
+        gap_tol_mm=2500.0,
+    )
+
     return accepted, segs
+
+
+def _wall_axis(w: dict) -> dict | None:
+    """返回墙中心线的规范化轴信息：p0, p1, u(单位方向), n(单位法向), ln(长度)。"""
+    cl = w.get("centerline_mm")
+    if not cl or len(cl) != 2:
+        return None
+    (x0, y0), (x1, y1) = cl[0], cl[1]
+    dx, dy = x1 - x0, y1 - y0
+    ln = math.hypot(dx, dy)
+    if ln < 1e-6:
+        return None
+    ux, uy = dx / ln, dy / ln
+    # 规范化方向：首分量非负，避免同一直线反向拆入不同桶
+    if ux < -1e-9 or (abs(ux) <= 1e-9 and uy < 0):
+        ux, uy = -ux, -uy
+    nx, ny = -uy, ux
+    return {"p0": (float(x0), float(y0)), "p1": (float(x1), float(y1)),
+            "u": (ux, uy), "n": (nx, ny), "ln": float(ln)}
+
+
+def _proj(P, p0, u):
+    return (P[0] - p0[0]) * u[0] + (P[1] - p0[1]) * u[1]
+
+
+def merge_collinear_walls(
+    walls: list[dict],
+    angle_tol_deg: float = 1.5,
+    normal_tol_mm: float = 40.0,
+    gap_tol_mm: float = 150.0,
+) -> list[dict]:
+    """
+    合并同向共线且端点相接/近接的墙段。
+
+    把同一堵长墙在 CAD 中被分成的多条短墙段，按方向与共线性聚类，
+    再按沿线坐标拼接，输出更少、更长的墙记录，便于与参考长墙一一对应。
+    """
+    if len(walls) <= 1:
+        return walls
+
+    axes = [_wall_axis(w) for w in walls]
+    n = len(walls)
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    step = math.radians(angle_tol_deg)
+    buckets: dict[int, list[int]] = {}
+    for i, ax in enumerate(axes):
+        if ax is None:
+            continue
+        ux, uy = ax["u"]
+        ang = math.atan2(uy, ux)
+        buckets.setdefault(int(round(ang / step)), []).append(i)
+
+    for idxs in buckets.values():
+        for ii in range(len(idxs)):
+            a = idxs[ii]
+            ax = axes[a]
+            if ax is None:
+                continue
+            ux, uy = ax["u"]
+            nx, ny = ax["n"]
+            p0a = ax["p0"]
+            ln_a = ax["ln"]
+            for jj in range(ii + 1, len(idxs)):
+                b = idxs[jj]
+                bx = axes[b]
+                if bx is None:
+                    continue
+                # 共线判断：b 的 p0 到直线 a 的法向距离
+                dn = abs((bx["p0"][0] - p0a[0]) * nx + (bx["p0"][1] - p0a[1]) * ny)
+                if dn > normal_tol_mm:
+                    continue
+                # 端点接近判断：b 的两端投影到 a 的沿线坐标，与 a 的 [0, ln_a] 区间
+                b0 = _proj(bx["p0"], p0a, (ux, uy))
+                b1 = _proj(bx["p1"], p0a, (ux, uy))
+                lo = max(0.0, b0, b1)
+                hi = min(ln_a, b0, b1)
+                # 若两区间有重叠，或间隙在容差内，则可合并
+                if lo <= hi + gap_tol_mm:
+                    union(a, b)
+
+    # 按分量聚集
+    comps: dict[int, list[int]] = {}
+    for i in range(n):
+        comps.setdefault(find(i), []).append(i)
+
+    merged: list[dict] = []
+    merged_counter = 0
+    for root, members in comps.items():
+        if len(members) == 1:
+            merged.append(walls[members[0]])
+            continue
+        # 以分量首墙为代表方向
+        rep = axes[members[0]]
+        if rep is None:
+            merged.extend(walls[i] for i in members)
+            continue
+        ux, uy = rep["u"]
+        nx, ny = rep["n"]
+        p0x, p0y = rep["p0"]
+        # 收集各段沿线区间、厚度、handles
+        intervals: list[tuple[float, float]] = []
+        thicks: list[float] = []
+        all_handles: list[str] = []
+        for i in members:
+            w = walls[i]
+            ax = axes[i]
+            if ax is None:
+                continue
+            pa = _proj(ax["p0"], (p0x, p0y), (ux, uy))
+            pb = _proj(ax["p1"], (p0x, p0y), (ux, uy))
+            intervals.append((min(pa, pb), max(pa, pb)))
+            thicks.append(w.get("thickness_mm", 0.0))
+            prov = w.get("provenance", {})
+            all_handles.extend(prov.get("handles", []))
+        intervals.sort(key=lambda iv: iv[0])
+        thicks.sort()
+        thickness = thicks[len(thicks) // 2]
+
+        # 同一合并分量整体合并为一段（跨越门窗缝隙），使碎墙压回长墙，
+        # 从而能与参考长墙按双向覆盖 ≥0.8 @50mm 一一对应。
+        comp_min = intervals[0][0]
+        comp_max = intervals[-1][1]
+        base = walls[members[0]]
+        view_id = base["provenance"].get("view_id", "")
+        if comp_max - comp_min < 50.0:
+            continue
+        x0 = p0x + ux * comp_min
+        y0 = p0y + uy * comp_min
+        x1 = p0x + ux * comp_max
+        y1 = p0y + uy * comp_max
+        half = thickness / 2.0
+        # 四角（CCW）：p0 偏 +n/2, p1 偏 +n/2, p1 偏 -n/2, p0 偏 -n/2
+        p1 = [round(x0 + nx * half, 2), round(y0 + ny * half, 2)]
+        p2 = [round(x1 + nx * half, 2), round(y1 + ny * half, 2)]
+        p3 = [round(x1 - nx * half, 2), round(y1 - ny * half, 2)]
+        p4 = [round(x0 - nx * half, 2), round(y0 - ny * half, 2)]
+        merged_counter += 1
+        merged.append({
+            "element_id": f"W-{view_id}-Merged-{merged_counter:03d}",
+            "category": "wall",
+            "ifc_class": "IfcWall",
+            "predefined_type": None,
+            "storey_id": base["storey_id"],
+            "storey_name": base["storey_name"],
+            "geometry_type": "vertical_extrusion",
+            "profile_mm": [p1, p2, p3, p4],
+            "centerline_mm": [[round(x0, 2), round(y0, 2)], [round(x1, 2), round(y1, 2)]],
+            "thickness_mm": round(thickness, 2),
+            "length_mm": round(comp_max - comp_min, 2),
+            "z_bottom_mm": base["z_bottom_mm"],
+            "z_top_mm": base["z_top_mm"],
+            "host_id": None,
+            "parent_id": None,
+            "provenance": {
+                "file": base["provenance"].get("file", "architecture.dxf"),
+                "view_id": view_id,
+                "handles": sorted(set(all_handles)),
+                "layers": base["provenance"].get("layers", []),
+                "source_type": "computed_double_line_merged",
+            },
+            "confidence": 0.7,
+            "warnings": list(base.get("warnings", [])),
+        })
+
+    return merged
