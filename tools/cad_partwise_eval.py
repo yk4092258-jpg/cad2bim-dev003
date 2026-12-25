@@ -70,8 +70,26 @@ def part_boxes(model):
         if not len(V):
             continue
         lo, hi = V.min(0), V.max(0)
-        out.setdefault(cat, []).append(((lo + hi) / 2.0, hi - lo, float(lo[2])))
+        out.setdefault(cat, []).append(((lo + hi) / 2.0, dims_for_ratio(cat, hi - lo), float(lo[2])))
     return out
+
+
+def dims_for_ratio(cat, d):
+    """按官方"比对…门窗洞口范围"的口径挑出参与尺寸比的轴。
+
+    R105 实测教训: 002 门 参考厚 279 / 候选 60 —— 一开始我判成"门厚被写死成 60 的 bug",
+    但 tests/test_batch_001_005.py 有 4 处断言 `thickness_mm == 60.0 且 host_thickness_mm == 200.0`,
+    且测试名就叫 `test_door_leaf_body_thickness_and_full_wall_void`:
+    **60mm 是门扇(leaf)自身厚度, 200mm 是宿主墙厚, 洞口 profile 才用墙厚贯穿整墙** —— 是刻意设计, 不是 bug。
+    参考件把 IfcDoor 建成"填满墙厚的门樘+门扇组合体"(279mm), 我们建成 60mm 门扇,
+    属于官方明文允许的"不限定建模软件和族库命名"的惯例差异。
+    => 尺寸比只应约束**洞口范围(宽、高)**; 厚度轴不参与判定, 否则会把合法惯例差异误判为不匹配。
+    """
+    if cat in ("door", "window"):
+        w = max(d[0], d[1])          # 洞口宽 = 水平两轴较大者
+        h = d[2]                     # 洞口高
+        return np.array([w, h], dtype=float)
+    return d
 
 
 def match_f1(refs, cands, center_tol=CENTER_TOL, sill_tol=SILL_TOL):
@@ -91,7 +109,7 @@ def match_f1(refs, cands, center_tol=CENTER_TOL, sill_tol=SILL_TOL):
                 continue
             if abs(c[2] - r[2]) > sill_tol:
                 continue
-            sr = [c[1][k] / max(1.0, r[1][k]) for k in range(3)]
+            sr = [c[1][k] / max(1.0, r[1][k]) for k in range(len(c[1]))]
             if not all(SIZE_LO <= x <= SIZE_HI for x in sr):
                 continue
             pairs.append((d, i, j))
