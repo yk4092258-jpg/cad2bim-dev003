@@ -54,7 +54,18 @@ DISCRETE = ("column", "beam", "door", "window", "stair", "railing")
 
 
 def part_boxes(model):
-    """{cat: [(center3, dims3, z0)]}, 每件一个包围盒。"""
+    """{cat: [(center3, dims3, z0)]}, 每件一个包围盒。
+
+    R117: 这里**不做**聚合还原(与 collect_union 有意不同)。
+    实测: 把父+子并成一个包围盒后, 004 参考的 24 个 IfcCurtainWall 各自变成"整面幕墙系统"
+    (含 1259 根龙骨 + 479 块面板, 几十米尺度), 而候选是 413 块 1.1m 的窗 ——
+    包围盒完全不可比, partwise MEAN 从 52.20 掉到 41.24。
+    原因: 件级 1:1 匹配隐含"两侧粒度可比"这一前提, 而题规同时说了两句:
+      "同类构件可以拆分或合并"(允许粒度不同) + "子构件须挂载在父级下"(要求聚合结构) ->
+      粒度差异在**空间占据**层面才可比, 在**件级**层面不可比。
+    所以: 聚合还原只用于 union(点云并集, 不重不漏); partwise 保持逐件包围盒,
+          且 window/slab 这类"参考可能是系统级、候选是散件"的类, 一律以 union 为准。
+    """
     out = {}
     for e in model:
         cat = EV.CAT_MAP.get(e.is_a())

@@ -269,23 +269,65 @@ def voxelize(P, step=VOX_STEP):
     return (C + 0.5) * step
 
 
+def aggregate_groups(model):
+    """按题规把"聚合体"还原成一个构件。
+
+    主办方 instruction.md 原文(004/001 均有):
+      "若幕墙或栏杆拆分为杆件、面板等子构件(如 IfcMember、IfcPlate、IfcBuildingElementPart),
+       须通过聚合或嵌套关系挂载在父级 IfcCurtainWall 或 IfcRailing 下。"
+    即**子构件不是独立计分项, 父级才是**。实测参考件结构(004):
+      IfcCurtainWall -> IfcMember 1259 + IfcPlate 479 + IfcDoor 20
+      IfcStair       -> IfcStairFlight 52 + IfcSlab 52
+      IfcRoof        -> IfcSlab 6
+    而候选输出里 IfcRelAggregates 只有 3 条(全是项目层级), 没有任何构件级聚合。
+    不做还原的话, CAT_MAP 会把 479 块幕墙面板当成 479 块"楼板"计进 slab、把幕墙里 20 扇门重复
+    计进 door, 并把一个楼梯拆成 1+52 件 -> 参考侧件数与点云双双被污染。
+    返回 (parent_of, children): parent_of[child_id]=parent_id, children[parent_id]=[子件...]。
+    """
+    parent_of = {}
+    children = {}
+    for a in model.by_type("IfcRelAggregates"):
+        try:
+            p = a.RelatingObject
+        except Exception:  # noqa: BLE001
+            continue
+        if p is None or CAT_MAP.get(p.is_a()) is None:
+            continue          # 父级不属于八类(如 IfcBuilding->IfcBuildingStorey), 不做还原
+        pid = p.id()
+        for c in (a.RelatedObjects or []):
+            try:
+                cid = c.id()
+            except Exception:  # noqa: BLE001
+                continue
+            parent_of[cid] = pid
+            children.setdefault(pid, []).append(c)
+    return parent_of, children
+
+
 def collect_union(model, dz_mm=0.0, relabel=None, vox=VOX_STEP):
-    """同类构件合并成一个大点云: {cat: (N,3)}。dz_mm / relabel 只为哨兵存在。"""
+    """同类构件合并成一个大点云: {cat: (N,3)}。dz_mm / relabel 只为哨兵存在。
+
+    R116: 聚合体的子构件几何并入父件(见 aggregate_groups), 不再单独计入所属类。
+    """
+    parent_of, children = aggregate_groups(model)
     out = defaultdict(list)
     for e in model:
         cat = CAT_MAP.get(e.is_a())
         if not cat:
             continue
+        if e.id() in parent_of:      # 子构件: 几何已并入父件
+            continue
         if getattr(e, "ObjectPlacement", None) is None:
             continue
         if relabel:
             cat = relabel.get(cat, cat)
-        P = surface_points(e)
-        if P is None or len(P) < 2:
-            continue
-        if dz_mm:
-            P = P + np.array([0.0, 0.0, float(dz_mm)])
-        out[cat].append(P)
+        for member in [e] + children.get(e.id(), []):
+            P = surface_points(member)
+            if P is None or len(P) < 2:
+                continue
+            if dz_mm:
+                P = P + np.array([0.0, 0.0, float(dz_mm)])
+            out[cat].append(P)
     return {k: (voxelize(np.vstack(v), vox) if v else np.empty((0, 3))) for k, v in out.items()}
 
 
