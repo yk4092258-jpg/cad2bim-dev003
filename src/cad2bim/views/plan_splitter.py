@@ -54,7 +54,7 @@ INT_TO_CN = {
     10: "十层",
 }
 
-EXCLUDE_TITLE_KEYWORDS = ("总平面", "楼梯", "详图", "标准层", "索引", "节点", "大样", "说明", "目录")
+EXCLUDE_TITLE_KEYWORDS = ("总平面", "楼梯", "详图", "底层", "标准层", "索引", "节点", "大样", "说明", "目录")
 
 FLOOR_TOKEN = r"(?:首|一|二|三|四|五|六|七|八|九|十|[1-9]|10)"
 _FLOOR_TOKEN_EXT = (
@@ -79,20 +79,11 @@ MECH_PLAN_RE = re.compile(
     r"^(?:出屋面)?(?:电梯)?机房层\s*(?:建筑)?平面(?:布置)?图$"
 )
 ROOF_PLAN_RE = re.compile(
-    r"^(?:屋顶层|屋面层|屋顶构架层|屋面构架层|屋顶)\s*(?:建筑)?平面(?:布置)?图$"
+    r"^(?:屋顶层|屋面层|屋顶构架层|屋面构架层|屋顶|顶层)\s*(?:建筑)?平面(?:布置)?图$"
 )
 B_CODE_PLAN_RE = re.compile(
     r"^(?:B|-)\s*([1-5])\s*[F层]?\s*(?:建筑)?平面(?:布置)?图$",
     re.IGNORECASE,
-)
-# "顶层平面布置图" 与 "屋顶平面布置图" 同楼不同标高（如 RF=18600，RF2=21900），
-# 必须分成两个 view_id，否则 dedupe 会丢顶层导致整栋缺顶板/墙。
-RF2_PLAN_RE = re.compile(
-    r"^(?:顶层)\s*(?:建筑)?平面(?:布置)?图$"
-)
-# "底层平面布置图" 通常即负一层/地下室，与"首层"不同；不要归入 EXCLUDE。
-BASEMENT_FLOOR_PLAN_RE = re.compile(
-    r"^(?:底层)\s*(?:建筑)?平面(?:布置)?图$"
 )
 F_RANGE_PLAN_RE = re.compile(
     r"^F?\s*([1-9]\d?)\s*[~～至\-—到]\s*F?\s*([1-9]\d?)\s*F\s*(?:建筑)?平面(?:布置)?图$",
@@ -288,37 +279,6 @@ def _match_floor_plan_title_core(s: str, display_title: str) -> dict | None:
             "storey_name": "屋顶层",
             "title_text": display_title,
             "is_roof": True,
-        }
-
-    if RF2_PLAN_RE.match(s):
-        return {
-            "view_id": "RF2",
-            "storey_ids": ["RF2"],
-            "storey_name": "顶层",
-            "title_text": display_title,
-            "is_roof": True,
-        }
-
-    if BASEMENT_PLAN_RE.match(s):
-        m = BASEMENT_PLAN_RE.match(s)
-        tok = m.group(1)
-        n = CN_NUM_MAP.get(tok, int(tok) if tok.isdigit() else 1)
-        sid = f"B{n}"
-        return {
-            "view_id": sid,
-            "storey_ids": [sid],
-            "storey_name": f"负{n}层",
-            "title_text": display_title,
-            "is_roof": False,
-        }
-
-    if BASEMENT_FLOOR_PLAN_RE.match(s):
-        return {
-            "view_id": "B1",
-            "storey_ids": ["B1"],
-            "storey_name": "底层",
-            "title_text": display_title,
-            "is_roof": False,
         }
 
     return None

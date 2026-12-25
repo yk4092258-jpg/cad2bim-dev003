@@ -910,7 +910,11 @@ def extract_storey_elevations(
     above_storeys = [s for s in physical_storeys if not s.startswith("B")]
     if not above_storeys:
         above_storeys = ["F1"]
-    target_above = above_storeys
+    # target_above = 全部地上/屋顶层；若 views 未显式给出任何屋顶层，兜底补一个顶层封盖 RF
+    # （保留旧"顶层多一个封盖标高"语义，兼容 views 不含 roof 的输入；有 RF/RF2 时不重复加）。
+    _roof_kinds = ("RF", "M1", "ATTIC")
+    has_roof = any(s.startswith(_roof_kinds) for s in above_storeys)
+    target_above = above_storeys if has_roof else (above_storeys + ["RF"])
     min_uniq_pos = min(3, max(1, len(above_storeys)))
 
     def _finish(res: list[dict], note: str | None) -> list[dict]:
