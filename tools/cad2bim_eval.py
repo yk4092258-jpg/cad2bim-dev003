@@ -458,7 +458,10 @@ def main():
         if not os.path.isfile(rifc):
             continue
         if args.selfcheck:
-            rows.append({"q": q, "selfcheck": selfcheck(rifc)})
+            # R253 修仪表自身的缺口: 这里原来只传 rifc, 于是 S3 永远走 self-relabel 兜底分支,
+            # 而哨兵的语义要求"打乱**候选**的类别"(候选才是被测对象; 参考内部构件天然相邻,
+            # 自比打乱会把值抬高, 判别力验证名存实亡)。有候选就必须带上。
+            rows.append({"q": q, "selfcheck": selfcheck(rifc, cifc if os.path.isfile(cifc) else None)})
             print(f"{q}: selfcheck {rows[-1]['selfcheck']}", flush=True)
             continue
         if not os.path.isfile(cifc):
