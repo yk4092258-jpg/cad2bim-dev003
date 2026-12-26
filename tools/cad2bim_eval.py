@@ -270,27 +270,28 @@ def voxelize(P, step=VOX_STEP):
 
 
 def aggregate_groups(model):
-    """按题规把"聚合体"还原成一个构件。
+    """按题规把聚合体的子构件**重新归类**(不是简单吞进父件包围盒)。
 
-    主办方 instruction.md 原文(004/001 均有):
-      "若幕墙或栏杆拆分为杆件、面板等子构件(如 IfcMember、IfcPlate、IfcBuildingElementPart),
-       须通过聚合或嵌套关系挂载在父级 IfcCurtainWall 或 IfcRailing 下。"
-    即**子构件不是独立计分项, 父级才是**。实测参考件结构(004):
-      IfcCurtainWall -> IfcMember 1259 + IfcPlate 479 + IfcDoor 20
-      IfcStair       -> IfcStairFlight 52 + IfcSlab 52
-      IfcRoof        -> IfcSlab 6
-    而候选输出里 IfcRelAggregates 只有 3 条(全是项目层级), 没有任何构件级聚合。
-    不做还原的话, CAT_MAP 会把 479 块幕墙面板当成 479 块"楼板"计进 slab、把幕墙里 20 扇门重复
-    计进 door, 并把一个楼梯拆成 1+52 件 -> 参考侧件数与点云双双被污染。
-    返回 (parent_of, children): parent_of[child_id]=parent_id, children[parent_id]=[子件...]。
+    实测参考件结构(004): CurtainWall -> IfcMember 1259 + IfcPlate 479 + IfcDoor 20;
+                          Stair -> IfcStairFlight 52 + IfcSlab 52;  Roof -> IfcSlab 6。
+    候选侧 IfcRelAggregates 只有 3 条(全是项目层级), 没有任何构件级聚合。
 
-    R122 精确化(重要): **只并入"自身不属于八类"的子件**(如 IfcMember、IfcBuildingElementPart)。
-    原因: 题规 L19 举的例子正是 `IfcMember`/`IfcPlate`/`IfcBuildingElementPart` 这类**没有独立类别**的
-    杆件面板, 要求它们挂到父级下计分; 但"挂在父级下"不等于"子件类别被父件吞掉"——
-    实测 001 有 3 件 `IfcRailing` 挂在 `IfcStair` 下, 若把它们并入 stair, railing 类直接
-    从 0.17 掉到 **0.00**(候选 23 件栏杆全变成"凭空多建"), 这显然不是官方"八类各自计分"的本意。
-    同理 `IfcDoor` 挂在 `IfcCurtainWall` 下仍应是门、`IfcSlab` 挂在 `IfcStair` 下仍是休息平台。
+    规则与原文依据:
+      IfcMember / IfcBuildingElementPart 挂在 CurtainWall 下 -> 龙骨, 题规 L17"幕墙不用分出单根龙骨" -> **不计**
+      IfcPlate   挂在 CurtainWall 下 -> 幕墙玻璃, 题规 L7"幕墙计入窗类" -> **window**
+      IfcSlab    挂在 Stair 下       -> 休息平台, 题规 L7"平台作为 IfcStair 的分解构件" -> **stair**
+      IfcSlab    挂在 Roof 下        -> 屋面, 题规第二类"板、基础和屋面" -> **slab**
+      其余子件(IfcDoor/IfcWindow/IfcRailing/IfcStairFlight/IfcColumn/IfcBeam/IfcWall) -> 保持自身类别
+
+    为什么不能"全吞并": 实测 001 有 3 件 IfcRailing 挂在 IfcStair 下, 若并入 stair,
+    railing 类从 0.174 直接归 0.000(候选 23 件栏杆全被判凭空多建) —— 显然不是"八类各自计分"的本意。
+    为什么不能"不还原": 004 的 479 块幕墙玻璃会被 IfcPlate->slab 当成 479 块楼板, slab 点云虚高到 4486075。
+
+    返回 (parent_of, children):
+      parent_of[child_id] = 该子件应归入的类别, 或 None 表示不计分;
+      children[parent_id] = 该父件下需要随父件一起收集的子件列表。
     """
+    SKIP_AS_MULLION = {"IfcMember", "IfcBuildingElementPart"}
     parent_of = {}
     children = {}
     for a in model.by_type("IfcRelAggregates"):
@@ -299,16 +300,27 @@ def aggregate_groups(model):
         except Exception:  # noqa: BLE001
             continue
         if p is None or CAT_MAP.get(p.is_a()) is None:
-            continue          # 父级不属于八类(如 IfcBuilding->IfcBuildingStorey), 不做还原
-        pid = p.id()
+            continue          # 父级不属于八类(如 IfcBuilding->IfcBuildingStorey), 不干预
+        pid, ptype = p.id(), p.is_a()
+        pcat = CAT_MAP[ptype]
         for c in (a.RelatedObjects or []):
             try:
-                cid = c.id()
+                cid, ctype = c.id(), c.is_a()
             except Exception:  # noqa: BLE001
                 continue
-            if CAT_MAP.get(c.is_a()) is not None:
-                continue      # 子件本身就有独立类别 -> 保持单独计分, 不并入父件
-            parent_of[cid] = pid
+            ncat = None
+            if ptype == "IfcCurtainWall":
+                if ctype in SKIP_AS_MULLION:
+                    ncat = None                 # 龙骨不计
+                elif ctype == "IfcPlate":
+                    ncat = "window"             # 幕墙玻璃计入窗类
+            elif ptype == "IfcStair" and ctype == "IfcSlab":
+                ncat = "stair"                  # 休息平台计入楼梯
+            elif ptype == "IfcRoof" and ctype == "IfcSlab":
+                ncat = "slab"                   # 屋面板计入"板、基础和屋面"
+            if ncat is None and ctype not in SKIP_AS_MULLION:
+                continue                        # 其余子件保持自身类别, 不并入
+            parent_of[cid] = ncat
             children.setdefault(pid, []).append(c)
     return parent_of, children
 
@@ -316,7 +328,8 @@ def aggregate_groups(model):
 def collect_union(model, dz_mm=0.0, relabel=None, vox=VOX_STEP):
     """同类构件合并成一个大点云: {cat: (N,3)}。dz_mm / relabel 只为哨兵存在。
 
-    R116: 聚合体的子构件几何并入父件(见 aggregate_groups), 不再单独计入所属类。
+    R123: 聚合体的子构件按题规重新归类(见 aggregate_groups) —— 龙骨不计、
+    幕墙玻璃进 window、休息平台进 stair、屋面板留 slab。
     """
     parent_of, children = aggregate_groups(model)
     out = defaultdict(list)
@@ -324,19 +337,24 @@ def collect_union(model, dz_mm=0.0, relabel=None, vox=VOX_STEP):
         cat = CAT_MAP.get(e.is_a())
         if not cat:
             continue
-        if e.id() in parent_of:      # 子构件: 几何已并入父件
+        if e.id() in parent_of:      # 子构件: 由父件统一收集并按规则归类
             continue
         if getattr(e, "ObjectPlacement", None) is None:
             continue
-        if relabel:
-            cat = relabel.get(cat, cat)
         for member in [e] + children.get(e.id(), []):
+            ncat = cat if member is e else parent_of.get(member.id(), cat)
+            if ncat is None:         # 龙骨等不计分项
+                continue
+            if relabel:              # 哨兵用: 只在最终归属上做一次重命名。
+                ncat = relabel.get(ncat, ncat)   # 曾在 cat 与 ncat 各做一次 => 双重映射,
+                # 而 SHUFFLE 里 stair<->railing 互为像, 两次映射会变回原类,
+                # 实测 label_shuffle 因此从 1.63 虚高到 23.03(stair/railing 乱类后 F1 一字不变)。
             P = surface_points(member)
             if P is None or len(P) < 2:
                 continue
             if dz_mm:
                 P = P + np.array([0.0, 0.0, float(dz_mm)])
-            out[cat].append(P)
+            out[ncat].append(P)
     return {k: (voxelize(np.vstack(v), vox) if v else np.empty((0, 3))) for k, v in out.items()}
 
 
