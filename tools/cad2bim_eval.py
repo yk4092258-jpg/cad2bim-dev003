@@ -374,17 +374,33 @@ def cat_f1_union(rp, cp, tol=TOL_MM):
     return f, n_r, n_c, prec, rec
 
 
-def selfcheck(ref_path):
-    """三哨兵: 自对照必须满分; 整体平移/类别错标必须显著掉分。不过就别信这套仪表。"""
+def selfcheck(ref_path, cand_path=None):
+    """三哨兵: 自对照必须满分; 整体平移/类别错标必须显著掉分。不过就别信这套仪表。
+
+    R130 修正 S3 的定义。原先 S3 用"参考 vs 参考乱类", 实测 004 得 **17.06**,
+    一度被误读成"stair↔railing 物理紧邻导致钝化"。逐类复算才发现真因:
+    参考模型**内部各构件本来就空间相邻甚至重叠**(板搁在墙上、幕墙面板贴着墙),
+    把自己 slab 的点改名成 wall 去比自己的 wall, 自然还能覆盖一片。
+    用"候选乱类 vs 参考"复算 004, 八类全部崩掉:
+      wall .306->.008  column .171->.043  beam .371->.001  slab .050->.004
+      door .508->.000  window .345->.000  stair .200->.010  railing .314->.041
+      => 均值 1.34 分, 判别力正常。
+    所以 S3 必须拿**候选**来乱类(它才是被测对象); 没有候选时才退回自比, 并注明该值会偏高。
+    """
     m = ifcopenshell.open(ref_path)
     R = collect_union(m)
     s_self, *_ = _score_union(R, R)
     s_z, *_ = _score_union(R, collect_union(m, dz_mm=300.0))
     lab = {"wall": "column", "column": "slab", "slab": "wall", "beam": "door",
            "door": "window", "window": "beam", "stair": "railing", "railing": "stair"}
-    s_lab, *_ = _score_union(R, collect_union(m, relabel=lab))
+    if cand_path:
+        s_lab, *_ = _score_union(R, collect_union(ifcopenshell.open(cand_path), relabel=lab))
+        mode = "cand-relabel"
+    else:
+        s_lab, *_ = _score_union(R, collect_union(m, relabel=lab))
+        mode = "self-relabel(该值因参考内部构件天然相邻而偏高, 仅兜底)"
     return {"selfref": round(s_self, 2), "shift_z300": round(s_z, 2),
-            "label_shuffle": round(s_lab, 2)}
+            "label_shuffle": round(s_lab, 2), "s3_mode": mode}
 
 
 SCORE_CAP = 0   # 默认关闭。实测: 两侧各抽 12 万点会让自对照从 100.0 掉到 87.54、
