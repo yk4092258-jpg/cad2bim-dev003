@@ -857,7 +857,181 @@ def trim_grid_to_core(segs, cls):
     return out
 
 
-def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
+def detect_door_arcs(gray, segs, rmin=22.0, rmax=55.0, min_quadrant=0.55,
+                     other_quadrant_max=0.30):
+    """从**原始灰度图**中检出"四分之一圆弧" -> 门扇开启轨迹。
+
+    R206 关键修正: 第一版把 `line_img`(形态学二值线掩膜) 喂给 HoughCircles, 十题 doors 全 0。
+    分级探针实测(_door_probe.py, 001):
+        Hough(line_img) -> **0 个圆**   (三档 param2 全 0)
+        Hough(原灰度)   -> 35 个圆 (param2=26) / 19 个 (40) / 0 个 (60)
+        Hough(ink二值)  -> 0 个圆
+    原因: HOUGH_GRADIENT 依赖**灰度梯度**, 二值掩膜把梯度压平, 完全检不出圆。
+    同时扇区覆盖率用的"墨"也修成"暗像素"(白底黑线图 img<128), 第一版写 `img>127` 把背景当墨。
+    做法: Hough 找圆心/半径 -> 沿圆周按 45 度扇区统计实际墨迹覆盖率。
+    门的开启轨迹只画 1/4 圆, 因此要求**恰好一个连续扇区段有墨、其余基本无墨**;
+    整圆/大半圆(水槽、洁具)会因多个扇区同时有墨而被排除。
+    半径区间 [22,55] 来自 R203 实测(门 25~48px, 洁具 <=18px)。
+    返回 [(cx, cy, r, a0, a1, sx, sy, ex, ey)] —— 圆心、半径、弧起止角、弧两端点。
+    """
+    try:
+        import cv2
+        import numpy as np
+    except Exception:  # noqa: BLE001
+        return []
+    img = gray
+    if img.ndim == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    # 白底黑线: 暗处才是墨。若是黑底白线(少数图纸), 自动反过来。
+    dark = int((img < 128).sum())
+    light = int((img >= 128).sum())
+    ink = (img < 128 if dark <= light else img >= 128).astype(np.uint8)
+    if ink.sum() < 400:
+        return []
+    try:
+        circles = cv2.HoughCircles(
+            img, cv2.HOUGH_GRADIENT, dp=1, minDist=int(rmin * 1.4),
+            param1=100, param2=26, minRadius=int(rmin), maxRadius=int(rmax))
+    except Exception:  # noqa: BLE001
+        return []
+    H, Wd = ink.shape
+    out = []
+    for c in circles[0]:
+        cx, cy, r = float(c[0]), float(c[1]), float(c[2])
+        if not (rmin <= r <= rmax):
+            continue
+        if cx - r < -2 or cy - r < -2 or cx + r > Wd + 2 or cy + r > H + 2:
+            continue
+        # 八个 45 度扇区的墨迹覆盖率
+        n_s = 48
+        hit = []
+        for k in range(n_s):
+            a0 = 2 * math.pi * k / n_s
+            a1 = 2 * math.pi * (k + 1) / n_s
+            cnt = tot = 0
+            m = 12
+            for t in range(m):
+                a = a0 + (a1 - a0) * (t + 0.5) / m
+                for dr in (-1.0, 0.0, 1.0):
+                    xx = int(round(cx + (r + dr) * math.cos(a)))
+                    yy = int(round(cy + (r + dr) * math.sin(a)))
+                    if 0 <= xx < Wd and 0 <= yy < H:
+                        tot += 1
+                        cnt += int(ink[yy, xx])
+                # 未命中计数一次即可
+            hit.append(1.0 if tot == 0 else cnt / float(tot))
+        on = [i for i, v in enumerate(hit) if v >= 0.6]
+        if not on:
+            continue
+        # 连续段合并(允许跨 0 度)
+        runs = []
+        seen = set()
+        for i in on:
+            if i in seen:
+                continue
+            j = i
+            cur = []
+            while True:
+                cur.append(j)
+                seen.add(j)
+                j = (j + 1) % n_s
+                if j not in on or len(cur) >= n_s:
+                    break
+            runs.append(cur)
+        if len(runs) != 1:
+            continue
+        run = runs[0]
+        frac = len(run) / float(n_s)
+        if frac < min_quadrant / 4.0 or frac > other_quadrant_max:
+            continue
+        a0 = 2 * math.pi * run[0] / n_s
+        a1 = 2 * math.pi * ((run[-1] + 1) % n_s) / n_s
+        if a1 < a0:
+            a1 += 2 * math.pi
+        sx = cx + r * math.cos(a0)
+        sy = cy + r * math.sin(a0)
+        ex = cx + r * math.cos(a1)
+        ey = cy + r * math.sin(a1)
+        # 门扇直边: 弧两端点连成的弦长度应 ~= 半径 * sqrt(2) (90 度弦)
+        chord = math.hypot(ex - sx, ey - sy)
+        if not (0.9 * r <= chord <= 1.9 * r):
+            continue
+        # 必须有一端贴在直线段端点附近(门铰链侧), 且附近有墙线
+        near_seg = False
+        for (x1, y1, x2, y2) in segs:
+            for (px, py) in ((sx, sy), (ex, ey)):
+                d1 = math.hypot(x1 - px, y1 - py)
+                d2 = math.hypot(x2 - px, y2 - py)
+                if min(d1, d2) <= 10.0:
+                    near_seg = True
+                    break
+            if near_seg:
+                break
+        if not near_seg:
+            continue
+        out.append((cx, cy, r, a0, a1, sx, sy, ex, ey))
+    # 去重(同一弧多次命中)
+    dedup = []
+    for a in out:
+        if any(math.hypot(a[0] - b[0], a[1] - b[1]) < 6.0 for b in dedup):
+            continue
+        dedup.append(a)
+    return dedup
+
+
+def label_doors(arcs, segs, line_cls, pair_dist=220.0):
+    """把弧分组为单开/双开门, 并把铰链侧的直边重标注为门类(不新增几何)。
+
+    双开门判据: 两条弧的端点相距 <= pair_dist 且近似镜像(半径接近)。
+    返回 (n_single, n_double)。
+    """
+    if not arcs:
+        return 0, 0
+    used = [False] * len(arcs)
+    n_single = n_double = 0
+    for i, a in enumerate(arcs):
+        if used[i]:
+            continue
+        best, bd = None, 1e9
+        for j in range(i + 1, len(arcs)):
+            if used[j]:
+                continue
+            b = arcs[j]
+            if abs(a[2] - b[2]) > max(6.0, 0.25 * a[2]):
+                continue
+            d = min(math.hypot(a[5] - b[5], a[6] - b[6]),
+                    math.hypot(a[7] - b[7], a[6] - b[6]),
+                    math.hypot(a[5] - b[7], a[6] - b[7]),
+                    math.hypot(a[7] - b[5], a[6] - b[5]))
+            if d <= pair_dist and d < bd:
+                best, bd = j, d
+        used[i] = True
+        if best is not None:
+            used[best] = True
+            n_double += 1
+            cls = "double_leaf_door"
+            anchors = [(a[5], a[6]), (a[7], a[6]), (arcs[best][5], arcs[best][6]),
+                       (arcs[best][7], arcs[best][6])]
+        else:
+            n_single += 1
+            cls = "single_leaf_door"
+            anchors = [(a[5], a[6]), (a[7], a[6])]
+        # 重标注最近的直边(门扇)为门类
+        for (px, py) in anchors:
+            kbest, kbd = None, 1e9
+            for k, (x1, y1, x2, y2) in enumerate(segs):
+                d = min(math.hypot(x1 - px, y1 - py), math.hypot(x2 - px, y2 - py))
+                if d < kbd:
+                    kbest, kbd = k, d
+            if kbest is not None and kbd <= 12.0 and line_cls[kbest] in (
+                    "wall", "annotation", "opening", "glass", "other", "concrete_column"):
+                line_cls[kbest] = cls
+    return n_single, n_double
+
+
+def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=(), arcs=()):
     parts = [
         '<?xml version="1.0" encoding="utf-8"?>',
         '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (W, H, W, H),
@@ -865,6 +1039,12 @@ def to_svg(W, H, lines, line_cls, circles, circle_cls, texts=()):
     for (x1, y1, x2, y2), c in zip(lines, line_cls):
         parts.append('<line stroke="black" stroke-width="%g" fill="none" data-semantic-name="%s" '
                      'x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" />' % (W_LINE, c, x1, y1, x2, y2))
+    for a in (arcs or ()):
+        cx, cy, r, a0, a1, sx, sy, ex, ey = a
+        large = 1 if abs(a1 - a0) > math.pi else 0
+        parts.append('<path stroke="black" stroke-width="%g" fill="none" '
+                     'data-semantic-name="single_leaf_door" d="M %.2f %.2f A %.2f %.2f 0 %d 1 %.2f %.2f"/>'
+                     % (1.5, sx, sy, r, r, large, ex, ey))
     for (cx, cy, r), c in zip(circles, circle_cls):
         parts.append('<circle stroke="black" stroke-width="%g" fill="none" data-semantic-name="%s" '
                      'cx="%.2f" cy="%.2f" r="%.2f" />' % (W_LINE, c, cx, cy, r))
@@ -971,6 +1151,22 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
     # glass 双线对实测：003 0.30 / 005 0.11 得分，但其余题把 wall/annotation 好线偷成
     # glass 错类，净收益 0.4115->0.4112（负）。停用，保留函数待更准判据。
     # nglass = label_glass(segs, line_cls)
+    # R207: 门检测实测**净负**, 先默认关闭(函数保留, 与 label_glass 同样处置), 换方法后再开。
+    #   输入修正有效: 第一版喂 line_img(二值掩膜) 十题 doors=0; 改为喂**原灰度图**后
+    #   Hough 能出圆(001 探针: line_img 0 个 / 原灰度 param2=26 35 个), 十题合计 doors=3。
+    #   但 A/B: mean_total 0.4889 -> 0.4888, cat_f1 0.0997 -> 0.0993 —— 检出量太小
+    #   (参考件六题就有 single 504 + double 257 件), 重标注反而略伤。
+    #   根因: HoughCircles 是按整圆投票, 1/4 圆弧只有 1/4 的边缘支持, 召回天然上不去。
+    #   下一步改用**连通域 + 最小二乘圆拟合 + 角度跨度≈90 度**(弧本身是连续曲线, 不需要整圆假设)。
+    _DOOR_ON = False
+    n_single = n_double = 0
+    _arcs = []
+    if _DOOR_ON:
+        try:
+            _arcs = detect_door_arcs(img, segs)
+            n_single, n_double = label_doors(_arcs, segs, line_cls)
+        except Exception:
+            _arcs = []
     label_elevators(segs, line_cls, diag)
     if th == 0.0:
         # 柱矩形与梁文字都在画布系；旋转模式下 segs 还在规范系，跳过（002 本就 nlabels=0）
@@ -985,8 +1181,9 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
         segs = inv
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
-        f.write(to_svg(W, H, segs, line_cls, circles, circle_cls, texts))
-    return W, H, len(segs), len(circles), ncol, nglyph, len(texts)
+        _out_arcs = _arcs if (th == 0.0 and n_single + n_double) else []
+        f.write(to_svg(W, H, segs, line_cls, circles, circle_cls, texts, _out_arcs))
+    return W, H, len(segs), len(circles), ncol, nglyph, len(texts), n_single + n_double
 
 
 def main():
@@ -1005,15 +1202,15 @@ def main():
             if not (os.path.isdir(os.path.join(args.all, q)) and os.path.isfile(png)):
                 continue
             out = os.path.join(args.cand or "artifacts/cand", q + ".svg")
-            W, H, nl, nc, ncol, nglyph, ntext = run_one(png, out, args.thresh, ocr=not args.no_ocr)
-            print("%s %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d -> %s"
-                  % (q, W, H, nl, nc, ncol, nglyph, ntext, out))
+            W, H, nl, nc, ncol, nglyph, ntext, ndoor = run_one(png, out, args.thresh, ocr=not args.no_ocr)
+            print("%s %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d doors=%d -> %s"
+                  % (q, W, H, nl, nc, ncol, nglyph, ntext, ndoor, out))
         return
     if not args.png or not args.out:
         ap.print_help()
         sys.exit(2)
-    W, H, nl, nc, ncol, nglyph, ntext = run_one(args.png, args.out, args.thresh, ocr=not args.no_ocr)
-    print("png %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d -> %s"
+    W, H, nl, nc, ncol, nglyph, ntext, ndoor = run_one(args.png, args.out, args.thresh, ocr=not args.no_ocr)
+    print("png %dx%d lines=%d circles=%d cols=%d glyphs=%d text=%d doors=%d -> %s"
           % (W, H, nl, nc, ncol, nglyph, ntext, args.out))
 
 
