@@ -857,7 +857,7 @@ def trim_grid_to_core(segs, cls):
     return out
 
 
-def detect_door_arcs(gray, segs, rmin=18.0, rmax=70.0, span_min=45.0, span_max=150.0,
+def detect_door_arcs(gray, segs, rmin=22.0, rmax=55.0, span_min=45.0, span_max=150.0,
                      tol=2.0, erase_dilate=5, min_pts=10):
     """检出"四分之一圆弧"(门扇开启轨迹): 先抹掉直线成分, 再对剩余曲线点做域内圆拟合。
 
@@ -959,6 +959,41 @@ def detect_door_arcs(gray, segs, rmin=18.0, rmax=70.0, span_min=45.0, span_max=1
             continue
         ded.append(a)
     return ded
+
+
+def filter_arcs_with_leaf(segs, arcs, dmax=8.0, lo=0.5, hi=2.2):
+    """只保留"至少一端邻接一条长度在 [0.5r, 2.2r] 的直线段"的弧。
+
+    R219 实测(`tools/_door_vs_corner.py`, 对每条检出弧找两端邻接直线段的最长长度):
+      001 参考有门(64 件): 半径 22/29/36, 邻接边 A=32~43 / B=10~12 —— **两端都接直线, 长度 ~r**
+      004 参考有门:        邻接边 17/11、10/81、12/103 —— 同样有约等于 r 的直边
+      008 参考 ref=0(却检出 86 条): 半径 18/19/20, **A=0.0 B=0.0 —— 完全孤立的弧**
+      007 参考 ref=0(检出 15 条): 半径 22/38/61, **A=0.0 B=0.0**
+    即门弧一定连着"门扇直边"(长度约等于门宽, 也就是约等于弧半径),
+    而家具圆角/装饰弧是孤立曲线段。这条判据从源头切断 R216 里 B 组(006/007/008)的误检,
+    同时保留 A 组(001/004/005)的召回。
+    """
+    if not arcs:
+        return []
+    out = []
+    for a in arcs:
+        r = a[2]
+        sx, sy, ex, ey = a[5], a[6], a[7], a[8]
+        keep = False
+        for (px, py) in ((sx, sy), (ex, ey)):
+            for (x1, y1, x2, y2) in segs:
+                d = min(math.hypot(x1 - px, y1 - py), math.hypot(x2 - px, y2 - py))
+                if d > dmax:
+                    continue
+                L = math.hypot(x2 - x1, y2 - y1)
+                if lo * r <= L <= hi * r:
+                    keep = True
+                    break
+            if keep:
+                break
+        if keep:
+            out.append(a)
+    return out
 
 
 def label_doors(arcs, segs, line_cls, pair_dist=220.0):
@@ -1138,12 +1173,12 @@ def run_one(png, out, thresh=160, ocr=True, allow_rotate=False):
     #   (参考件六题就有 single 504 + double 257 件), 重标注反而略伤。
     #   根因: HoughCircles 是按整圆投票, 1/4 圆弧只有 1/4 的边缘支持, 召回天然上不去。
     #   下一步改用**连通域 + 最小二乘圆拟合 + 角度跨度≈90 度**(弧本身是连续曲线, 不需要整圆假设)。
-    _DOOR_ON = False
+    _DOOR_ON = True   # R220: 加上"门扇直边"过滤与实测半径窗口后重开
     n_single = n_double = 0
     _arcs = []
     if _DOOR_ON:
         try:
-            _arcs = detect_door_arcs(img, segs)
+            _arcs = filter_arcs_with_leaf(segs, detect_door_arcs(img, segs))
             n_single, n_double = label_doors(_arcs, segs, line_cls)
         except Exception:
             _arcs = []
