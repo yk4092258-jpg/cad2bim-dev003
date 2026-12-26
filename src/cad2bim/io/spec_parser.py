@@ -70,6 +70,7 @@ def parse_instruction(instruction_path: str | Path) -> dict:
     pos_y_info: dict | None = None
     axis_spacings: list[dict] = []
     elevations: list[dict] = []
+    axis_equivalences: list[dict] = []
     warnings: list[str] = []
 
     for idx, line in enumerate(lines, start=1):
@@ -195,6 +196,45 @@ def parse_instruction(instruction_path: str | Path) -> dict:
                 "source_line": idx,
             })
 
+    # 跨层轴系等价声明（如“1 轴与 D-1 轴共线”“A 轴位于 D-A 轴正北 10.000 米”）：
+    #   地下室/塔楼分离的题用前缀不同的轴系命名同方向网格，题面以括号给出等价与平移。
+    #   只做结构化提取，供 geo 层按“本层轴系→题面原点轴系 + 平移”重建坐标架；
+    #   缺失时不猜测、不作为放宽任何几何门的理由。
+    for idx, line in enumerate(lines, start=1):
+        s = line.strip()
+        if not s:
+            continue
+        for m_col in re.finditer(
+            r"([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴与\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴共线",
+            s,
+        ):
+            axis_equivalences.append({
+                "local_label": m_col.group(1),
+                "ref_label": m_col.group(2),
+                "relation": "collinear",
+                "axis": None,
+                "offset_mm": 0.0,
+                "source_line": idx,
+                "raw_text": s,
+            })
+        for m_off in re.finditer(
+            r"([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴位于\s*([0-9A-Za-z][0-9A-Za-z/\-]*)\s*轴\s*"
+            r"(正北|正南|正东|正西)\s*([0-9]+(?:\.[0-9]+)?)\s*(毫米|米|mm|m)",
+            s,
+        ):
+            dir_ax = {"正北": "y", "正南": "y", "正东": "x", "正西": "x"}[m_off.group(3)]
+            dir_sg = {"正北": 1.0, "正南": -1.0, "正东": 1.0, "正西": -1.0}[m_off.group(3)]
+            axis_equivalences.append({
+                "local_label": m_off.group(1),
+                "ref_label": m_off.group(2),
+                "relation": "offset",
+                "axis": dir_ax,
+                # local = ref + sign*dist（北/东为正）
+                "offset_mm": dir_sg * round(_to_mm(m_off.group(4), m_off.group(5)), 3),
+                "source_line": idx,
+                "raw_text": s,
+            })
+
     if unit_info is None:
         raise SpecValidationError(f"instruction.md 未找到图纸单位声明：{path}")
     if origin_info is None or pos_x_info is None or pos_y_info is None:
@@ -222,5 +262,6 @@ def parse_instruction(instruction_path: str | Path) -> dict:
         "pos_y_axes": [pos_y_info["from_axis"], pos_y_info["to_axis"]],
         "axis_spacings_mm": unique_spacings,
         "elevations_mm": elevations,
+        "axis_equivalences": axis_equivalences,
         "warnings": warnings,
     }
