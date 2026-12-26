@@ -105,6 +105,9 @@ BARE_BASEMENT_PLAN_RE = re.compile(
 )
 
 FRAME_INSERT_KEYWORDS = ("图框", "TK", "FRAME", "TLBK", "TITLE", "A0", "A1", "A2")
+# R173: 结构判据的记忆化缓存(按 doc+块名+阈值)。prelim 图纸块定义可达 6900+ 个,
+# 但 msp 里的 INSERT 种类只有几十到一百多, 每个只展开一层嵌套, 所以缓存后开销可控。
+_FRAME_RECT_CACHE: dict = {}
 TITLE_BLOCK_LAYER_KEYWORDS = ("TK", "PUB_TITLE")
 
 
@@ -472,6 +475,67 @@ def _text_height(ent) -> float:
     return 0.0
 
 
+def _block_has_frame_rect(doc, block_name: str, wmin: float, hmin: float, _cache: dict | None = None) -> bool:
+    """结构判据: 块内(含一层嵌套)是否存在达到图框尺度、且长宽比合理的闭合矩形多段线。
+
+    用于替代"只认块名关键词"的做法(见 R173)。限制:
+      - 只展开一层嵌套, 避免在天正巨图(块定义可达数千个)里递归爆量;
+      - 长宽比限定 0.45~2.6, 覆盖 A 系列(√2≈1.41)与横竖两种放法, 排除细长表格框;
+      - 点数 4~8, 与"矩形图框"一致。
+    """
+    if doc is None or not block_name:
+        return False
+    key = (id(doc), block_name, round(wmin), round(hmin))
+    cache = _FRAME_RECT_CACHE
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    found = False
+    try:
+        blocks = [doc.blocks.get(block_name)]
+        parent = blocks[0]
+        if parent is not None:
+            for sub in parent:
+                if sub.dxftype() == "INSERT":
+                    try:
+                        blocks.append(doc.blocks.get(sub.dxf.name))
+                    except Exception:
+                        continue
+        for blk in blocks:
+            if blk is None:
+                continue
+            for e in blk:
+                if e.dxftype() != "LWPOLYLINE":
+                    continue
+                try:
+                    pts = [(float(q[0]), float(q[1])) for q in e.get_points("xy")]
+                    closed = bool(e.closed)
+                except Exception:
+                    continue
+                if len(pts) < 4 or len(pts) > 8:
+                    continue
+                if not closed:
+                    if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > 10.0:
+                        continue
+                xs = [q[0] for q in pts]
+                ys = [q[1] for q in pts]
+                w, h = max(xs) - min(xs), max(ys) - min(ys)
+                if w < wmin or h < hmin:
+                    continue
+                if w * h < wmin * hmin * 1.2:
+                    continue
+                ratio = max(w, h) / max(1.0, min(w, h))
+                if 0.45 <= ratio <= 2.6:
+                    found = True
+                    break
+            if found:
+                break
+    except Exception:
+        found = False
+    cache[key] = found
+    return found
+
+
 def _collect_candidate_frames(
     msp,
     min_frame_w_mm: float,
@@ -496,12 +560,22 @@ def _collect_candidate_frames(
         if (x1 - x0) >= min_frame_w_mm and (y1 - y0) >= min_frame_h_mm:
             raw_frames.append((x0, y0, x1, y1, ent.dxf.layer))
 
-    # 来源 B：图框 INSERT（如 "A0+ E图框"）
+    # 来源 B：图框 INSERT。
+    # R173: 原来**只按块名/图层名关键词**认领图框(`FRAME_INSERT_KEYWORDS`)。
+    # 实测 prelim/005 因此整题 `frames.json` 为空(5 个视图一个框都建不起来, 而 sample 五题最少也有 4 个):
+    #   它的 msp 里 LINE/LWPOLYLINE = 0, 全部内容放在 11 个 INSERT 中, 块名 `AR_SHEET_01..08`
+    #   —— 不含 图框/TK/FRAME/TLBK/TITLE/A0/A1/A2 任何一个 => 关键词判据 0 命中;
+    #   而块定义 `AR_SHEET_01` 内图层 `0` 上就有一条 **84.0 x 59.4 m、4 点、closed=True 的闭合
+    #   LWPOLYLINE**, 这正是 A 系列图幅外框(AR_SHEET 是天正/鸿慈"图幅"块的典型命名)。
+    # 处置: 保留关键词快速通道, 另加**结构判据**——块内(含一层嵌套)存在达到图框尺度的闭合矩形
+    # 多段线即视为图框候选。这与 `dxf_utils.block_has_axis_bubble_geometry` 在 R56 的做法同构:
+    # **从命名判据换成结构判据**, 不放宽任何对齐/证据门禁, 只是不再要求制图者用我们认识的块名。
     for ent in msp.query("INSERT"):
         nm = ent.dxf.get("name", "")
         ly = ent.dxf.layer
         nm_u, ly_u = nm.upper(), ly.upper()
-        if not any(kw in nm_u or kw in ly_u or kw in nm or kw in ly for kw in FRAME_INSERT_KEYWORDS):
+        by_name = any(kw in nm_u or kw in ly_u or kw in nm or kw in ly for kw in FRAME_INSERT_KEYWORDS)
+        if not by_name and not _block_has_frame_rect(getattr(ent, "doc", None), nm, min_frame_w_mm, min_frame_h_mm):
             continue
         try:
             ext = ezbbox.extents([ent], fast=True)
