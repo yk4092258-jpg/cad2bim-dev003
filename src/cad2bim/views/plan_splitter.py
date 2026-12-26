@@ -866,9 +866,20 @@ def detect_floor_plan_views(
                 "_split": 1 if is_split else 0,
             }
             prev = best_by_view.get(vid)
-            # 优先轴网特征更多；若相近优先非拆分子框，再选完整外框
-            key_new = (cand["_g_total"], -cand["_split"], cand["_area"])
-            if prev is None or key_new > (prev["_g_total"], -prev["_split"], prev["_area"]):
+            # R162: 择优键把"未经切分的完整图框"提到第一优先, 再比轴网特征数。
+            # 原键 ( _g_total, -_split, _area ) 有个必现后果: 图层 0 上那个 163x947 m 的
+            # **底图外包络**经 _split_multi_plan_frame 切出的子块, 因为吃下了同列多张图纸
+            # (立面/剖面/节点详图)的内容, 轴网特征数天然远高于真图框, 于是永远顶掉真图框。
+            # 实测(005): 六个楼层标题**各自都被一个 84x42 和一个 80x40 的真图框完整包住**
+            # (tools/_title_in_frame.py), 但只有 RF 被容器切出的 163x409 m 子块抢走
+            # (frame_layer="0#split"), 导致其轴号/轴线聚类混入其他图幅 -> alignment gate
+            # 报 det=-1.000 拒建框 -> 005 屋顶层 slab(7.4%)/wall(6.0%)/railing(1004 段)全丢。
+            # 图框是制图者亲手画的边界, 切分只是无框时的猜测, 因此"有真框就用真框"在工程上成立。
+            # 该改动**不动候选集**(与 R158 删容器不同), 只影响"同一 view_id 同时有真框与切分子块"
+            # 的竞争; det/残差/P07/证据门禁一条都不碰。
+            key_new = (0 if cand["_split"] else 1, cand["_g_total"], cand["_area"])
+            key_prev = (0 if prev["_split"] else 1, prev["_g_total"], prev["_area"]) if prev else None
+            if key_prev is None or key_new > key_prev:
                 best_by_view[vid] = cand
 
     # 5. 无图框兜底：仅在图框法零命中时启用轴网空间聚类分幅
