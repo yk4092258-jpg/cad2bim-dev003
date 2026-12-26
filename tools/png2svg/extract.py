@@ -961,7 +961,7 @@ def detect_door_arcs(gray, segs, rmin=22.0, rmax=55.0, span_min=45.0, span_max=1
     return ded
 
 
-def filter_arcs_with_leaf(segs, arcs, dmax=8.0, lo=0.5, hi=2.2):
+def filter_arcs_with_leaf(segs, arcs, dmax=8.0, lo=0.30, hi=2.2):
     """只保留"至少一端邻接一条长度在 [0.5r, 2.2r] 的直线段"的弧。
 
     R219 实测(`tools/_door_vs_corner.py`, 对每条检出弧找两端邻接直线段的最长长度):
