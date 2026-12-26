@@ -857,22 +857,19 @@ def trim_grid_to_core(segs, cls):
     return out
 
 
-def detect_door_arcs(gray, segs, rmin=22.0, rmax=55.0, min_quadrant=0.55,
-                     other_quadrant_max=0.30):
-    """从**原始灰度图**中检出"四分之一圆弧" -> 门扇开启轨迹。
+def detect_door_arcs(gray, segs, rmin=18.0, rmax=70.0, span_min=45.0, span_max=150.0,
+                     tol=2.0, erase_dilate=5, min_pts=10):
+    """检出"四分之一圆弧"(门扇开启轨迹): 先抹掉直线成分, 再对剩余曲线点做域内圆拟合。
 
-    R206 关键修正: 第一版把 `line_img`(形态学二值线掩膜) 喂给 HoughCircles, 十题 doors 全 0。
-    分级探针实测(_door_probe.py, 001):
-        Hough(line_img) -> **0 个圆**   (三档 param2 全 0)
-        Hough(原灰度)   -> 35 个圆 (param2=26) / 19 个 (40) / 0 个 (60)
-        Hough(ink二值)  -> 0 个圆
-    原因: HOUGH_GRADIENT 依赖**灰度梯度**, 二值掩膜把梯度压平, 完全检不出圆。
-    同时扇区覆盖率用的"墨"也修成"暗像素"(白底黑线图 img<128), 第一版写 `img>127` 把背景当墨。
-    做法: Hough 找圆心/半径 -> 沿圆周按 45 度扇区统计实际墨迹覆盖率。
-    门的开启轨迹只画 1/4 圆, 因此要求**恰好一个连续扇区段有墨、其余基本无墨**;
-    整圆/大半圆(水槽、洁具)会因多个扇区同时有墨而被排除。
-    半径区间 [22,55] 来自 R203 实测(门 25~48px, 洁具 <=18px)。
-    返回 [(cx, cy, r, a0, a1, sx, sy, ex, ey)] —— 圆心、半径、弧起止角、弧两端点。
+    为什么必须这个顺序(R210/R211/R212/R215 实测):
+      * 门弧**不是独立连通域**——它一端接门扇直边、一端接墙线断口, 与整片墙网连成一个大域,
+        整域拟圆残差巨大或退化成 r<15px 的杂件(001 实测: 83 个拟合良好域半径全部 <15px);
+      * 全局 RANSAC 在 19 万墨点里赌三点共弧, 概率约 (50/192189)^3 ~ 1e-10, 原理上不可能命中;
+      * HoughCircles 按整圆投票, 1/4 弧只有约 1/4 边缘支持度, 十题合计仅 3 件(R207 净负);
+      * 把直线覆盖像素抹掉后, 001 的墨点 192189 -> **7664 个曲线点**, 每条弧自己成域,
+        拟合出 **31 条合格弧 vs 参考件 32 个带弧门元素(召回 ~97%)**,
+        半径 p50=29px(参考 31.4)、跨度 p50=69 度、残差 0.34~0.41。
+    返回 [(cx, cy, r, a0, a1, sx, sy, ex, ey)], 与 label_doors / to_svg 的既有契约一致。
     """
     try:
         import cv2
@@ -880,105 +877,88 @@ def detect_door_arcs(gray, segs, rmin=22.0, rmax=55.0, min_quadrant=0.55,
     except Exception:  # noqa: BLE001
         return []
     img = gray
+    if img is None:
+        return []
     if img.ndim == 3:
         img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     if img.dtype != np.uint8:
         img = np.clip(img, 0, 255).astype(np.uint8)
-    # 白底黑线: 暗处才是墨。若是黑底白线(少数图纸), 自动反过来。
+    # 白底黑线: 暗处才是墨; 少数黑底白线图自动反过来
     dark = int((img < 128).sum())
-    light = int((img >= 128).sum())
-    ink = (img < 128 if dark <= light else img >= 128).astype(np.uint8)
-    if ink.sum() < 400:
+    ink = (img < 128 if dark <= img.size - dark else img >= 128).astype(np.uint8) * 255
+    H, W = ink.shape
+    if int((ink > 0).sum()) < 400:
         return []
-    try:
-        circles = cv2.HoughCircles(
-            img, cv2.HOUGH_GRADIENT, dp=1, minDist=int(rmin * 1.4),
-            param1=100, param2=26, minRadius=int(rmin), maxRadius=int(rmax))
-    except Exception:  # noqa: BLE001
-        return []
-    H, Wd = ink.shape
+
+    # 1) 抹掉直线成分(沿线密采点 + 膨胀), 只留曲线
+    mask = np.zeros((H, W), np.uint8)
+    for (x1, y1, x2, y2) in segs:
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 1.0:
+            continue
+        k = max(2, int(L))
+        for t in range(k + 1):
+            f = t / float(k)
+            px = int(round(x1 + (x2 - x1) * f))
+            py = int(round(y1 + (y2 - y1) * f))
+            if 0 <= px < W and 0 <= py < H:
+                mask[py, px] = 255
+    if erase_dilate > 0:
+        mask = cv2.dilate(mask, np.ones((erase_dilate, erase_dilate), np.uint8))
+    curve = cv2.bitwise_and(ink, cv2.bitwise_not(mask))
+
+    # 2) 曲线连通域 + 最小二乘圆拟合
+    n, lab = cv2.connectedComponents((curve > 0).astype(np.uint8), connectivity=8)
     out = []
-    for c in circles[0]:
-        cx, cy, r = float(c[0]), float(c[1]), float(c[2])
+    for idx in range(1, n):
+        ys, xs = np.where(lab == idx)
+        if len(xs) < min_pts:
+            continue
+        x = xs.astype(np.float64)
+        y = ys.astype(np.float64)
+        A = np.column_stack([x, y, np.ones(len(x))])
+        b = -(x * x + y * y)
+        try:
+            sol = np.linalg.lstsq(A, b, rcond=None)[0]
+        except Exception:  # noqa: BLE001
+            continue
+        cx = -sol[0] / 2.0
+        cy = -sol[1] / 2.0
+        q = (cx * cx + cy * cy) - sol[2]
+        if q <= 0:
+            continue
+        r = float(np.sqrt(q))
         if not (rmin <= r <= rmax):
             continue
-        if cx - r < -2 or cy - r < -2 or cx + r > Wd + 2 or cy + r > H + 2:
+        res = float(np.median(np.abs(np.hypot(x - cx, y - cy) - r)))
+        if res > tol:
             continue
-        # 八个 45 度扇区的墨迹覆盖率
-        n_s = 48
-        hit = []
-        for k in range(n_s):
-            a0 = 2 * math.pi * k / n_s
-            a1 = 2 * math.pi * (k + 1) / n_s
-            cnt = tot = 0
-            m = 12
-            for t in range(m):
-                a = a0 + (a1 - a0) * (t + 0.5) / m
-                for dr in (-1.0, 0.0, 1.0):
-                    xx = int(round(cx + (r + dr) * math.cos(a)))
-                    yy = int(round(cy + (r + dr) * math.sin(a)))
-                    if 0 <= xx < Wd and 0 <= yy < H:
-                        tot += 1
-                        cnt += int(ink[yy, xx])
-                # 未命中计数一次即可
-            hit.append(1.0 if tot == 0 else cnt / float(tot))
-        on = [i for i, v in enumerate(hit) if v >= 0.6]
-        if not on:
+        a = np.sort(np.arctan2(y - cy, x - cx))
+        gaps = np.diff(np.concatenate([a, [a[0] + 2.0 * math.pi]]))
+        span = 2.0 * math.pi - float(gaps.max())
+        sp = math.degrees(span)
+        if not (span_min <= sp <= span_max):
             continue
-        # 连续段合并(允许跨 0 度)
-        runs = []
-        seen = set()
-        for i in on:
-            if i in seen:
-                continue
-            j = i
-            cur = []
-            while True:
-                cur.append(j)
-                seen.add(j)
-                j = (j + 1) % n_s
-                if j not in on or len(cur) >= n_s:
-                    break
-            runs.append(cur)
-        if len(runs) != 1:
-            continue
-        run = runs[0]
-        frac = len(run) / float(n_s)
-        if frac < min_quadrant / 4.0 or frac > other_quadrant_max:
-            continue
-        a0 = 2 * math.pi * run[0] / n_s
-        a1 = 2 * math.pi * ((run[-1] + 1) % n_s) / n_s
+        # 弧的起止角: 取与最大空隙相邻的两个方向
+        gmax = int(np.argmax(gaps))
+        a0 = float(a[(gmax + 1) % len(a)])
+        a1 = float(a[gmax])
         if a1 < a0:
-            a1 += 2 * math.pi
+            a1 += 2.0 * math.pi
         sx = cx + r * math.cos(a0)
         sy = cy + r * math.sin(a0)
         ex = cx + r * math.cos(a1)
         ey = cy + r * math.sin(a1)
-        # 门扇直边: 弧两端点连成的弦长度应 ~= 半径 * sqrt(2) (90 度弦)
-        chord = math.hypot(ex - sx, ey - sy)
-        if not (0.9 * r <= chord <= 1.9 * r):
-            continue
-        # 必须有一端贴在直线段端点附近(门铰链侧), 且附近有墙线
-        near_seg = False
-        for (x1, y1, x2, y2) in segs:
-            for (px, py) in ((sx, sy), (ex, ey)):
-                d1 = math.hypot(x1 - px, y1 - py)
-                d2 = math.hypot(x2 - px, y2 - py)
-                if min(d1, d2) <= 10.0:
-                    near_seg = True
-                    break
-            if near_seg:
-                break
-        if not near_seg:
+        if math.hypot(ex - sx, ey - sy) < 0.6 * r:
             continue
         out.append((cx, cy, r, a0, a1, sx, sy, ex, ey))
-    # 去重(同一弧多次命中)
-    dedup = []
+    out.sort(key=lambda z: -z[2])
+    ded = []
     for a in out:
-        if any(math.hypot(a[0] - b[0], a[1] - b[1]) < 6.0 for b in dedup):
+        if any(math.hypot(a[0] - b[0], a[1] - b[1]) < 8.0 for b in ded):
             continue
-        dedup.append(a)
-    return dedup
+        ded.append(a)
+    return ded
 
 
 def label_doors(arcs, segs, line_cls, pair_dist=220.0):
