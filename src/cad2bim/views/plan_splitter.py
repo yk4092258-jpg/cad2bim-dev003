@@ -570,23 +570,39 @@ def _collect_candidate_frames(
     # 处置: 保留关键词快速通道, 另加**结构判据**——块内(含一层嵌套)存在达到图框尺度的闭合矩形
     # 多段线即视为图框候选。这与 `dxf_utils.block_has_axis_bubble_geometry` 在 R56 的做法同构:
     # **从命名判据换成结构判据**, 不放宽任何对齐/证据门禁, 只是不再要求制图者用我们认识的块名。
-    for ent in msp.query("INSERT"):
-        nm = ent.dxf.get("name", "")
-        ly = ent.dxf.layer
-        nm_u, ly_u = nm.upper(), ly.upper()
-        by_name = any(kw in nm_u or kw in ly_u or kw in nm or kw in ly for kw in FRAME_INSERT_KEYWORDS)
-        if not by_name and not _block_has_frame_rect(getattr(ent, "doc", None), nm, min_frame_w_mm, min_frame_h_mm):
-            continue
-        try:
-            ext = ezbbox.extents([ent], fast=True)
-        except Exception:
-            continue
-        if not ext.has_data:
-            continue
-        x0, y0 = float(ext.extmin.x), float(ext.extmin.y)
-        x1, y1 = float(ext.extmax.x), float(ext.extmax.y)
-        if (x1 - x0) >= min_frame_w_mm and (y1 - y0) >= min_frame_h_mm:
-            raw_frames.append((x0, y0, x1, y1, f"INSERT:{nm}"))
+    # R175: **结构判据只在关键词通道一无所获时兜底**, 不与关键词并列。
+    # 原因(R174 实测回归): 与关键词并列时, prelim/001 的 frames 从 **5 掉到 3**
+    #   (views 来源由 `GRID_CLUSTER_FALLBACK`×4 变成 `INSERT:yct-841-594`×3 + `INSERT:*U7`,
+    #    新进来的块图框抢占了原本可用边界, 但它们自己的 align 又没通过)。
+    # 改成"零候选才兜底"后: 能正常工作的题(001 等)完全走不到结构判据, 影响面被压到
+    # "本来一个候选框都收集不到 => 整题 0 构件"的情形(正是 prelim/005), 只可能变好不会变坏。
+    def _push_insert_frames(use_structural: bool) -> None:
+        for ent in msp.query("INSERT"):
+            nm = ent.dxf.get("name", "")
+            ly = ent.dxf.layer
+            nm_u, ly_u = nm.upper(), ly.upper()
+            by_name = any(kw in nm_u or kw in ly_u or kw in nm or kw in ly
+                          for kw in FRAME_INSERT_KEYWORDS)
+            if not by_name:
+                if not use_structural:
+                    continue
+                if not _block_has_frame_rect(
+                        getattr(ent, "doc", None), nm, min_frame_w_mm, min_frame_h_mm):
+                    continue
+            try:
+                ext = ezbbox.extents([ent], fast=True)
+            except Exception:
+                continue
+            if not ext.has_data:
+                continue
+            x0, y0 = float(ext.extmin.x), float(ext.extmin.y)
+            x1, y1 = float(ext.extmax.x), float(ext.extmax.y)
+            if (x1 - x0) >= min_frame_w_mm and (y1 - y0) >= min_frame_h_mm:
+                raw_frames.append((x0, y0, x1, y1, f"INSERT:{nm}"))
+
+    _push_insert_frames(False)
+    if not raw_frames:
+        _push_insert_frames(True)
 
     # 去重（100 mm 容差）
     unique_frames: list[tuple[float, float, float, float, str]] = []
